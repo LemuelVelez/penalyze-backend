@@ -12133,7 +12133,7 @@ export async function planScopedStudentRefreshKeys(
     SELECT DISTINCT public.masterlist_student_number_key(student_id) AS student_key
     FROM unnest($1::text[]) AS requested(student_id)
     WHERE public.masterlist_student_number_key(student_id) <> ''
-    ORDER BY student_key`, [...new Set([...studentIds, ...attendanceKeys])]);
+    ORDER BY student_key`, [[...new Set([...studentIds, ...attendanceKeys])]]);
   return rows.length ? rows.map((row) => row.student_key) : null;
 }
 

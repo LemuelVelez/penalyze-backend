@@ -1,5 +1,5 @@
 import { isPlaceholderStudentNumber, placeholderStudentNumberMessage } from "../services/masterlist-normalize";
-import { runSubmittedJob } from "../services/maintenance-jobs.service";
+import { runSubmittedJob, type JobProgress } from "../services/maintenance-jobs.service";
 import { randomUUID } from "crypto";
 import type { NextFunction, Request, Response } from "express";
 import jwt from "jsonwebtoken";
@@ -137,49 +137,90 @@ export async function requests(
   }
 }
 
-function sendReviewFailure(res: Response, error: unknown, fallback: string, stage?: string) {
-  const raw = error as { statusCode?: number; message?: string; code?: string; expose?: boolean; dbCode?: string; primaryCommitted?: boolean } | null;
-  const expected = raw?.expose === true && (!raw.code || raw.code === "MASTERLIST_ACTIVE") &&
+function sendReviewFailure(res: Response, error: unknown, fallback: string, stage = "validating") {
+  const raw = error as { statusCode?: number; message?: string; code?: string; expose?: boolean; dbCode?: string; primaryCommitted?: boolean; cause?: unknown; jobId?: string; phase?: string } | null;
+  const primaryCommitted = raw?.primaryCommitted === true;
+  const code = raw?.code ?? "";
+  const dbCode = raw?.dbCode ?? (code === "MAINTENANCE_JOB_FAILED" || code === "MAINTENANCE_RESUME_REQUIRED" ? "" : code);
+  const expected = raw?.expose === true && (!code || code === "MASTERLIST_ACTIVE") &&
     [400, 401, 403, 404, 409, 422].includes(raw.statusCode ?? 0) &&
     typeof raw.message === "string";
+  const requestId = randomUUID();
   let status = expected ? raw.statusCode! : 500;
   let message = expected ? raw.message! : fallback;
-  let requestId: string | undefined;
-  if (!expected) {
-    requestId = randomUUID();
-    const code = raw?.code ?? "";
-    const dbCode = raw?.dbCode ?? code;
-    if (code === "MAINTENANCE_RESUME_REQUIRED") {
-      status = 503;
-      message = `The approval was saved, but recalculating attendance results stopped${raw?.dbCode ? ` (database code ${raw.dbCode})` : ""}. Press Resume on the "Attendance request review" banner to finish. Do not cancel the saved operation.`;
-    } else if (dbCode === "ATTENDANCE_REVIEW_LOCK_TIMEOUT") {
-      status = 503;
-      message = "Another attendance operation still holds the database lock. This approval was not saved. Finish the ongoing import, masterlist reconciliation, or other attendance update before retrying.";
-    } else if (dbCode === "55P03") {
-      status = 503;
-      message = "A database lock blocked the approval. No changes were saved. Finish the other attendance operation before trying again.";
-    } else if (["40P01", "40001", "53300", "57P03"].includes(dbCode)) {
-      status = 503;
-      message = "Attendance processing is busy. Refresh the request list and try again shortly.";
-    } else if (dbCode === "57014") {
-      status = 503;
-      message = "Attendance processing exceeded its time limit. Refresh the request list before trying again.";
-    }
-    console.error(`[${requestId}] Attendance request review failed (${stage ?? "validating"}):`, error);
-    message += ` Reference: ${requestId}.`;
+  const causeMessage = (raw?.cause as { message?: string } | undefined)?.message ?? raw?.message ?? "";
+  const stageLabels: Record<string, string> = {
+    validating: "validating the request",
+    resolving_events: "resolving requested events",
+    adding_attendance: "adding attendance records",
+    updating_records: "updating student records",
+    waiting_for_lock: "waiting for the attendance lock",
+    syncing_absences: "recalculating absences",
+    refreshing_final_results: "refreshing final attendance results",
+    refreshing_calculations: "refreshing attendance calculations",
+    refreshing_penalties: "refreshing fines and penalties",
+    finalizing: "finalizing the request",
+  };
+
+  if (primaryCommitted || code === "MAINTENANCE_RESUME_REQUIRED") {
+    status = 503;
+    message = `The approval was saved, but recalculating attendance results stopped${raw?.dbCode ? ` (database code ${raw.dbCode})` : ""}. Press Resume on the "Attendance request review" banner to finish. Do not cancel the saved operation.`;
+  } else if (dbCode === "ATTENDANCE_REVIEW_LOCK_TIMEOUT") {
+    status = 503;
+    message = "Another attendance operation still holds the database lock. This approval was not saved. Finish the ongoing import, masterlist reconciliation, or other attendance update before retrying.";
+  } else if (dbCode === "55P03") {
+    status = 503;
+    message = "A database lock blocked the approval. No changes were saved. Finish the other attendance operation before trying again.";
+  } else if (["40P01", "40001", "53300", "57P03"].includes(dbCode)) {
+    status = 503;
+    message = "Attendance processing is busy. No changes were saved. Refresh the request list and try again shortly.";
+  } else if (dbCode === "57014") {
+    status = 503;
+    message = "Attendance processing exceeded its time limit. No changes were saved. Refresh the request list before trying again.";
+  } else if (/^23[0-9A-Z]{3}$/.test(dbCode)) {
+    status = 409;
+    message = `The approval conflicts with existing attendance data (database code ${dbCode}). No changes were saved. Refresh the list and review the student's events before retrying.`;
+  } else if (/^22[0-9A-Z]{3}$/.test(dbCode)) {
+    status = 422;
+    message = `The request contains data the database rejected (database code ${dbCode}). No changes were saved.`;
+  } else if (/^42[0-9A-Z]{3}$/.test(dbCode)) {
+    message = `The database schema is out of date (database code ${dbCode}). Run the backend migrations (npm run migrate), then retry. No changes were saved.`;
+  } else if (/^08[0-9A-Z]{3}$/.test(dbCode) || /connection terminated|terminating connection/i.test(causeMessage) || ["ECONNRESET", "ECONNREFUSED", "EPIPE", "ETIMEDOUT", "57P01", "57P02"].includes(dbCode)) {
+    status = 503;
+    message = "The database connection was interrupted. No changes were saved. Retry shortly.";
+  } else if (code === "MAINTENANCE_JOB_FAILED" && !dbCode) {
+    status = 503;
+    message = `Recalculation failed while ${stageLabels[stage] ?? "processing the request"}. No changes were saved. Retry; if it repeats, share the reference with the administrator.`;
+  } else if (expected) {
+    message += " No changes were saved.";
+  } else {
+    message += " No changes were saved. Retry; if it repeats, share the reference with the administrator.";
   }
+
+  const failure = {
+    message: `${message} Reference: ${requestId}.`,
+    code: primaryCommitted || code === "MAINTENANCE_RESUME_REQUIRED" ? "MAINTENANCE_RESUME_REQUIRED" : code === "MASTERLIST_ACTIVE" ? code : "REVIEW_NOT_SAVED",
+    requestId,
+  };
+  console.error(`[${requestId}] Attendance request review failed (${stage}) job=${raw?.jobId ?? "-"} phase=${raw?.phase ?? "-"} db=${dbCode || "-"}:`, raw?.cause ?? error);
   res.locals.auditOutcome = "failed";
-  if (res.destroyed) {
-    console.error("Attendance review failed after the client connection closed:", error);
-  }
   if (res.destroyed || res.writableEnded) return;
   if (res.headersSent) {
-    writeProgressStreamMessage(res, { type: "error", message, ...(raw?.code === "MASTERLIST_ACTIVE" || raw?.code === "MAINTENANCE_RESUME_REQUIRED" ? { code: raw.code } : {}) });
+    writeProgressStreamMessage(res, { type: "error", ...failure });
     res.end();
   } else {
-    if (requestId) res.setHeader("X-Request-ID", requestId);
-    res.status(status).json({ message, ...(requestId ? { requestId } : {}), ...(raw?.code === "MASTERLIST_ACTIVE" || raw?.code === "MAINTENANCE_RESUME_REQUIRED" ? { code: raw.code } : {}) });
+    res.setHeader("X-Request-ID", requestId);
+    res.status(status).json(failure);
   }
+}
+
+function mapReviewProgress(progress: JobProgress): AttendanceRequestReviewProgress {
+  const stage = progress.reviewStage ?? (progress.stage === "parsing" ? "validating" : progress.stage === "reconciling_records" ? "adding_attendance" : progress.stage);
+  return {
+    ...progress,
+    stage: (stage === "finalizing" && progress.percent < 50 ? "validating" : stage) as AttendanceRequestReviewProgress["stage"],
+    completed: progress.processed,
+  };
 }
 
 // A database statement or advisory lock can run without progress events for
@@ -269,7 +310,7 @@ export async function reviewRequestWithProgress(
     stageStarted = Date.now();
     stopHeartbeat = startReviewHeartbeat(res, () => lastProgress, () => stageStarted);
     const result = await runSubmittedJob<Awaited<ReturnType<typeof reviewAttendanceRequest>>>("request_group_review",null,{operation:"single",body:req.body??{},requestId:req.params.id},req.user?.sub,progress=>{
-        const mapped={...progress,stage:progress.stage === "finalizing" && progress.percent<50 ? "validating" : progress.stage} as AttendanceRequestReviewProgress;
+        const mapped=mapReviewProgress(progress);
         if(stage!==mapped.stage)stageStarted=Date.now();stage=mapped.stage;lastProgress=mapped;
         writeProgressStreamMessage(res,{type:"progress",progress:mapped});
       },()=>req.aborted||res.destroyed||res.writableEnded);
@@ -346,7 +387,7 @@ export async function reviewRequestGroupWithProgress(
     stageStarted = Date.now();
     stopHeartbeat = startReviewHeartbeat(res, () => lastProgress, () => stageStarted);
     const result = await runSubmittedJob<Awaited<ReturnType<typeof reviewAttendanceRequestGroup>>>("request_group_review",null,{operation:"group",body:req.body??{},requestId:req.params.id},req.user?.sub,progress=>{
-        const mapped={...progress,stage:progress.stage === "finalizing" && progress.percent<50 ? "validating" : progress.stage} as AttendanceRequestReviewProgress;
+        const mapped=mapReviewProgress(progress);
         if(stage!==mapped.stage)stageStarted=Date.now();stage=mapped.stage;lastProgress=mapped;
         writeProgressStreamMessage(res,{type:"progress",progress:mapped});
       },()=>req.aborted||res.destroyed||res.writableEnded);

@@ -2070,7 +2070,7 @@ export async function reviewAttendanceRequest(
         createdAttendanceCount = await applyApprovedZeroAttendance(client, request);
         emit({
           stage: "syncing_absences", percent: 45,
-          message: "Calculating the student's missed events and fines.",
+          message: context ? "Recalculation will continue after the approval is saved." : "Calculating the student's missed events and fines.",
         });
         if(context)context.defer({schoolYearId:request.school_year_id,studentIds:[request.student_id],scopeFines:true,studentKeysOnly:true});
         else {
@@ -2134,49 +2134,59 @@ export async function reviewAttendanceRequest(
         appliedEventCount = approvedAttendance.appliedEventCount;
         const refreshStudentIds = [...new Set([request.student_id, approvedAttendance.studentId])];
 
-        emit({
-          stage: "syncing_absences",
-          percent: 42,
-          message: "Recalculating the student's absences.",
-        });
-        // Commit the approved status only after its attendance and fines are current.
-        await syncAbsencesForStudents(
-          client,
-          refreshStudentIds,
-          request.school_year_id,
-          true,
-          true,
-        );
+        // Inline reviews commit only after attendance and fines are current.
+        // Jobs save the approval first, then recalculate from a resumable checkpoint.
+        if (context) {
+          context.defer({ schoolYearId: request.school_year_id, studentIds: refreshStudentIds, scopeFines: true, studentKeysOnly: true });
+          emit({
+            stage: "syncing_absences",
+            percent: 42,
+            message: "Recalculation will continue after the approval is saved.",
+          });
+        } else {
+          emit({
+            stage: "syncing_absences",
+            percent: 42,
+            message: "Recalculating the student's absences.",
+          });
+          await syncAbsencesForStudents(
+            client,
+            refreshStudentIds,
+            request.school_year_id,
+            true,
+            true,
+          );
 
-        await refreshDerivedAttendanceResultsForStudentsWithClient(
-          client,
-          [request.school_year_id],
-          refreshStudentIds,
-          (progress) => {
-            const progressMap = {
-              refreshing_final_results: {
-                percent: 54,
-                message: "Refreshing final attendance results.",
-              },
-              refreshing_calculations: {
-                percent: 72,
-                message: "Refreshing attendance calculations.",
-              },
-              refreshing_penalties: {
-                percent: 89,
-                message: "Refreshing fines and penalties.",
-              },
-            } as const;
-            const mapped = progressMap[progress.stage];
-            emit({
-              stage: progress.stage,
-              percent: mapped.percent,
-              message: mapped.message,
-              completed: progress.scopeIndex,
-              total: progress.scopeTotal,
-            });
-          },
-        );
+          await refreshDerivedAttendanceResultsForStudentsWithClient(
+            client,
+            [request.school_year_id],
+            refreshStudentIds,
+            (progress) => {
+              const progressMap = {
+                refreshing_final_results: {
+                  percent: 54,
+                  message: "Refreshing final attendance results.",
+                },
+                refreshing_calculations: {
+                  percent: 72,
+                  message: "Refreshing attendance calculations.",
+                },
+                refreshing_penalties: {
+                  percent: 89,
+                  message: "Refreshing fines and penalties.",
+                },
+              } as const;
+              const mapped = progressMap[progress.stage];
+              emit({
+                stage: progress.stage,
+                percent: mapped.percent,
+                message: mapped.message,
+                completed: progress.scopeIndex,
+                total: progress.scopeTotal,
+              });
+            },
+          );
+        }
       }
     }
 
@@ -2215,19 +2225,21 @@ export async function reviewAttendanceRequest(
   };
   const result = context ? await work(context.client) : await withTransaction(work);
 
-  emit({
-    stage: "finalizing",
-    percent: 98,
-    message: "Request review saved.",
-  });
+  if (!context) {
+    emit({
+      stage: "finalizing",
+      percent: 98,
+      message: "Request review saved.",
+    });
+
+    emit({
+      stage: "finalizing",
+      percent: 100,
+      message: "Attendance request review completed.",
+    });
+  }
 
   const request = result.request;
-
-  emit({
-    stage: "finalizing",
-    percent: 100,
-    message: "Attendance request review completed.",
-  });
 
   return result.requestType === "details_correction"
     ? { request, updatedRowCount: result.updatedRowCount }
@@ -2367,7 +2379,6 @@ export async function reviewAttendanceRequestGroup(
     const approvedIds: string[] = [];
     const approvedEventSchoolYearIds = new Set<string>();
     const detailSchoolYearIds = new Set<string>();
-    const eventApprovalYears = new Set<string>();
     const refreshIdsByYear = new Map<string, Set<string>>();
     const addRefreshIds = (schoolYearId: string, ...ids: string[]) => {
       const keys = refreshIdsByYear.get(schoolYearId) ?? new Set<string>([studentId]);
@@ -2488,48 +2499,54 @@ export async function reviewAttendanceRequestGroup(
         addRefreshIds(request.school_year_id, request.student_id, approvedAttendance.studentId);
         approvedIds.push(request.id);
         approvedEventSchoolYearIds.add(request.school_year_id);
-        eventApprovalYears.add(request.school_year_id);
       }
 
       if (approvedEventSchoolYearIds.size) {
-        // Refresh approved events before their status commits. Details changes
-        // may also affect other students, so keep their full-year resumable job.
-        const schoolYearIds = [...approvedEventSchoolYearIds].filter((schoolYearId) => {
-          const hasEvents = eventApprovalYears.has(schoolYearId);
-          if (context && (!hasEvents || detailSchoolYearIds.has(schoolYearId))) {
+        // Jobs defer each affected year once. Details changes need a full-year
+        // refresh; event and no-participation approvals need only student keys.
+        const schoolYearIds = [...approvedEventSchoolYearIds];
+        if (context) {
+          for (const schoolYearId of schoolYearIds) {
             context.defer({ schoolYearId, studentIds: refreshIdsForYear(schoolYearId), scopeFines: true, studentKeysOnly: !detailSchoolYearIds.has(schoolYearId) });
           }
-          return !context || hasEvents;
-        });
-        for (let index = 0; index < schoolYearIds.length; index += 1) {
           emit({
             stage: "syncing_absences",
-            percent: 56 + ((index + 1) / schoolYearIds.length) * 10,
-            message: `Syncing absences for school year ${index + 1} of ${schoolYearIds.length}.`,
+            percent: 56,
+            message: "Recalculation will continue after the approval is saved.",
             completed: approvedIds.length,
             total,
           });
-          await syncAbsencesForStudents(client, refreshIdsForYear(schoolYearIds[index]), schoolYearIds[index], true, true);
-        }
-        for (let index = 0; index < schoolYearIds.length; index += 1) {
-          const schoolYearId = schoolYearIds[index];
-          const report: NonNullable<Parameters<typeof refreshDerivedAttendanceResultsForSchoolYearsWithClient>[2]> = (progress) => {
-            const mapped = {
-              refreshing_final_results: { percent: 72, message: "Refreshing final attendance results." },
-              refreshing_calculations: { percent: 83, message: "Refreshing attendance calculations." },
-              refreshing_penalties: { percent: 92, message: "Refreshing fines and penalties." },
-            } as const;
+        } else {
+          for (let index = 0; index < schoolYearIds.length; index += 1) {
             emit({
-              stage: progress.stage,
-              ...mapped[progress.stage],
-              completed: index + 1,
-              total: schoolYearIds.length,
+              stage: "syncing_absences",
+              percent: 56 + ((index + 1) / schoolYearIds.length) * 10,
+              message: `Syncing absences for school year ${index + 1} of ${schoolYearIds.length}.`,
+              completed: approvedIds.length,
+              total,
             });
-          };
-          if (!context && detailSchoolYearIds.has(schoolYearId)) {
-            await refreshDerivedAttendanceResultsForSchoolYearsWithClient(client, [schoolYearId], report);
-          } else {
-            await refreshDerivedAttendanceResultsForStudentsWithClient(client, [schoolYearId], refreshIdsForYear(schoolYearId), report);
+            await syncAbsencesForStudents(client, refreshIdsForYear(schoolYearIds[index]), schoolYearIds[index], true, true);
+          }
+          for (let index = 0; index < schoolYearIds.length; index += 1) {
+            const schoolYearId = schoolYearIds[index];
+            const report: NonNullable<Parameters<typeof refreshDerivedAttendanceResultsForSchoolYearsWithClient>[2]> = (progress) => {
+              const mapped = {
+                refreshing_final_results: { percent: 72, message: "Refreshing final attendance results." },
+                refreshing_calculations: { percent: 83, message: "Refreshing attendance calculations." },
+                refreshing_penalties: { percent: 92, message: "Refreshing fines and penalties." },
+              } as const;
+              emit({
+                stage: progress.stage,
+                ...mapped[progress.stage],
+                completed: index + 1,
+                total: schoolYearIds.length,
+              });
+            };
+            if (detailSchoolYearIds.has(schoolYearId)) {
+              await refreshDerivedAttendanceResultsForSchoolYearsWithClient(client, [schoolYearId], report);
+            } else {
+              await refreshDerivedAttendanceResultsForStudentsWithClient(client, [schoolYearId], refreshIdsForYear(schoolYearId), report);
+            }
           }
         }
       }
@@ -2572,20 +2589,23 @@ export async function reviewAttendanceRequestGroup(
   };
   const result = context ? await work(context.client) : await withTransaction(work);
 
-  emit({
-    stage: "finalizing",
-    percent: 98,
-    message: "Group review saved.",
-    completed: requestIds.length,
-    total: requestIds.length,
-  });
-  emit({
-    stage: "finalizing",
-    percent: 100,
-    message: "Attendance request group review completed.",
-    completed: requestIds.length,
-    total: requestIds.length,
-  });
+  if (!context) {
+    emit({
+      stage: "finalizing",
+      percent: 98,
+      message: "Group review saved.",
+      completed: requestIds.length,
+      total: requestIds.length,
+    });
+    emit({
+      stage: "finalizing",
+      percent: 100,
+      message: "Attendance request group review completed.",
+      completed: requestIds.length,
+      total: requestIds.length,
+    });
+  }
+
   return result;
 }
 

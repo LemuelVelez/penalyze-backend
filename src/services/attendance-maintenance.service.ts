@@ -80,7 +80,7 @@ export function attendanceMaintenanceHandler(kind:string):JobHandler {
       } else if(kind === "request_group_review") {
         const report = (progress: AttendanceRequestReviewProgress) => {
           const stage = progress.stage === "syncing_absences" || progress.stage === "refreshing_final_results" || progress.stage === "refreshing_calculations" || progress.stage === "refreshing_penalties" || progress.stage === "finalizing" ? progress.stage : "reconciling_records";
-          onProgress?.({stage,percent:Math.min(24,Math.floor(progress.percent*0.24)),message:progress.message,processed:progress.completed,total:progress.total});
+          onProgress?.({stage,reviewStage:progress.stage,percent:Math.min(24,Math.floor(progress.percent*0.24)),message:progress.message,processed:progress.completed,total:progress.total});
         };
         if(input.operation === "single") state.result=await reviewAttendanceRequest(input.requestId,job.created_by,input.body as Parameters<typeof reviewAttendanceRequest>[2],report,undefined,primary);
         else state.result=await reviewAttendanceRequestGroup(job.created_by,input.body as Parameters<typeof reviewAttendanceRequestGroup>[1],report,undefined,primary);

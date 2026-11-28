@@ -9,7 +9,7 @@ import { planMasterlistMaintenance, stepMasterlistMaintenance, smallerMasterlist
 
 type JobPlan = { total: number; phase: string; cursor: object; state: object };
 type JobStep = JobPlan & { done: boolean; processed: number; percent: number; message: string; result?: unknown };
-export type JobProgress = MasterlistProgress & { attendance?: AttendanceImportProgress };
+export type JobProgress = MasterlistProgress & { attendance?: AttendanceImportProgress; reviewStage?: string };
 export type JobHandler = { kind: string; plan(client: PoolClient, job: MaintenanceJob): Promise<JobPlan>; step(client: PoolClient, job: MaintenanceJob, onProgress?: (progress: JobProgress) => void): Promise<JobStep> };
 const handlers = new Map<string, JobHandler>();
 export function registerJobHandler(handler: JobHandler) { handlers.set(handler.kind, handler); }
@@ -81,7 +81,7 @@ export async function runJob(id: string, onProgress?: (progress: JobProgress) =>
   let job = claimed ?? await claimJob(id);
   const token = job.runner_token;
   const handler = requireHandler(job.kind);
-  const emit = (message: string, phase = job.phase) => onProgress?.({stage:reconciliationStage(phase),percent:Number(job.percent),message,processed:job.processed,total:job.total});
+  const emit = (message: string, phase = job.phase, reviewStage?: string) => onProgress?.({stage:reconciliationStage(phase),percent:Number(job.percent),message,processed:job.processed,total:job.total,...(reviewStage ? {reviewStage} : {})});
   let lockRetries = 0;
   try {
     while (!isCancelled()) {
@@ -96,8 +96,9 @@ export async function runJob(id: string, onProgress?: (progress: JobProgress) =>
             if (lockRetries >= 14) {
               const holders = await listAttendanceAbsenceSyncLockHolders(client);
               const detail = holders.map(holder=>`${holder.application_name || "PostgreSQL session"} (PID ${holder.pid ?? "unknown"})`).join(", ");
-              const message = `Attendance synchronization advisory lock is held by ${detail || "another attendance operation"}. Resume after it finishes.`;
-              return (await client.query<MaintenanceJob>("UPDATE maintenance_jobs SET status='paused',last_error=$3,message=$3,runner_token=NULL,updated_at=clock_timestamp() WHERE id=$1 AND runner_token=$2 RETURNING *",[id,token,message])).rows[0];
+              const cancelled = current.kind === "request_group_review" && ["queued","primary"].includes(current.phase);
+              const message = `Attendance synchronization advisory lock is held by ${detail || "another attendance operation"}. ${cancelled ? "No changes were saved. Retry after it finishes." : "Resume after it finishes."}`;
+              return (await client.query<MaintenanceJob>("UPDATE maintenance_jobs SET status=$4,last_error=$3,message=$3,runner_token=NULL,updated_at=clock_timestamp() WHERE id=$1 AND runner_token=$2 RETURNING *",[id,token,message,cancelled ? "cancelled" : "paused"])).rows[0];
             }
             await client.query("UPDATE maintenance_jobs SET heartbeat_at=clock_timestamp(),updated_at=clock_timestamp() WHERE id=$1 AND runner_token=$2",[id,token]);
             return null;
@@ -138,34 +139,61 @@ export async function runJob(id: string, onProgress?: (progress: JobProgress) =>
       }
       if (!checkpoint) {
         if (++lockRetries >= 15) {
-          const message = "Attendance synchronization advisory lock is held by another attendance operation. Resume after it finishes.";
-          const paused = (await jobPool.query<MaintenanceJob>("UPDATE maintenance_jobs SET status='paused',last_error=$3,message=$3,runner_token=NULL,updated_at=clock_timestamp() WHERE id=$1 AND runner_token=$2 RETURNING *",[id,token,message])).rows[0];
+          const cancelled = job.kind === "request_group_review" && ["queued","primary"].includes(job.phase);
+          const message = `Attendance synchronization advisory lock is held by another attendance operation. ${cancelled ? "No changes were saved. Retry after it finishes." : "Resume after it finishes."}`;
+          const paused = (await jobPool.query<MaintenanceJob>("UPDATE maintenance_jobs SET status=$4,last_error=$3,message=$3,runner_token=NULL,updated_at=clock_timestamp() WHERE id=$1 AND runner_token=$2 RETURNING *",[id,token,message,cancelled ? "cancelled" : "paused"])).rows[0];
           return paused ? normalized(paused) : getJob(id);
         }
         emit("Waiting for another attendance operation…"); await setTimeout(2000); continue;
       }
       lockRetries = 0;
       job = normalized(checkpoint);
-      if (job.status === "paused") { emit(job.last_error ?? "Maintenance paused."); return job; }
+      if (job.status === "paused" || job.status === "cancelled") { emit(job.last_error ?? "Maintenance paused."); return job; }
       if (job.status === "completed") { emit(job.message ?? "Maintenance completed.","finalize"); return job; }
-      emit(job.message ?? "Checkpoint saved.",previousPhase === "queued" ? job.phase : previousPhase);
+      if (job.kind === "request_group_review" && previousPhase !== job.phase) {
+        const nextMessage: Record<string, string> = {
+          primary: "Validating the attendance request review.",
+          sync_absences: "Recalculating absences from the saved approval.",
+          refresh_final_results: "Refreshing final attendance results.",
+          refresh_calculations: "Refreshing attendance calculations.",
+          refresh_penalties: "Refreshing fines and penalties.",
+          finalize: "Finalizing the saved attendance request review.",
+        };
+        emit(`${job.message ?? "Checkpoint saved."} ${nextMessage[job.phase] ?? ""}`.trim(),job.phase,job.phase === "primary" ? "validating" : undefined);
+      } else emit(job.message ?? "Checkpoint saved.",previousPhase === "queued" ? job.phase : previousPhase);
       await setImmediate();
     }
     const paused = (await jobPool.query<MaintenanceJob>("UPDATE maintenance_jobs SET status='paused',runner_token=NULL,updated_at=clock_timestamp() WHERE id=$1 AND runner_token=$2 RETURNING *",[id,token])).rows[0];
     return paused ? normalized(paused) : getJob(id);
   } catch (error) {
     console.error(`[maintenance-job ${id}] ${job.phase}`,error);
+    let primaryCommitted = !["queued","primary"].includes(job.phase);
+    const isReview = job.kind === "request_group_review";
     const message = safeError(error);
-    try { await jobPool.query("UPDATE maintenance_jobs SET status='failed',last_error=$3,runner_token=NULL,updated_at=clock_timestamp() WHERE id=$1 AND runner_token=$2",[id,token,message]); }
-    catch (checkpointError) { console.error(`[maintenance-job ${id}] Unable to save failure`,checkpointError); }
+    try {
+      // The persisted phase also covers a lost connection during COMMIT: never
+      // cancel a review whose primary checkpoint actually reached the database.
+      const saved = (await jobPool.query<MaintenanceJob>(
+        "UPDATE maintenance_jobs SET status=CASE WHEN kind='request_group_review' AND phase IN ('queued','primary') THEN 'cancelled' ELSE 'failed' END,last_error=$3,runner_token=NULL,updated_at=clock_timestamp() WHERE id=$1 AND runner_token=$2 RETURNING *",
+        [id,token,message],
+      )).rows[0];
+      if (saved) {
+        job = normalized(saved);
+        primaryCommitted = !["queued","primary"].includes(job.phase);
+      }
+    } catch (checkpointError) { console.error(`[maintenance-job ${id}] Unable to save failure`,checkpointError); }
     const raw = error as {statusCode?:number;expose?:boolean;code?:string};
-    if(raw?.expose && raw.statusCode && raw.statusCode<500) throw error;
+    if(raw?.expose && raw.statusCode && raw.statusCode<500 && !(isReview && primaryCommitted)) {
+      if (isReview) throw Object.assign(new Error((error as Error).message), {
+        statusCode: raw.statusCode, expose: true, code: raw.code, cause: error, jobId: id, phase: job.phase, jobKind: job.kind, primaryCommitted,
+      });
+      throw error;
+    }
     const dbCode = typeof raw?.code === "string" ? raw.code : undefined;
-    const primaryCommitted = !["queued","primary"].includes(job.phase);
     throw Object.assign(new Error(message), {
       statusCode: 503, expose: true,
       code: primaryCommitted ? "MAINTENANCE_RESUME_REQUIRED" : (dbCode ?? "MAINTENANCE_JOB_FAILED"),
-      dbCode, jobId: id, primaryCommitted,
+      dbCode, jobId: id, primaryCommitted, cause: error, phase: job.phase, jobKind: job.kind,
     });
   }
 }
@@ -181,7 +209,17 @@ export async function recoverMaintenanceJobs() {
 export async function runSubmittedJob<T>(kind:string,schoolYearId:string|null,input:unknown,actor?:string,onProgress?:(progress:JobProgress)=>void,isCancelled?:()=>boolean):Promise<T> {
   const job=await createOrGetJob(kind,schoolYearId,input,actor);
   const result=await runJob(job.id,onProgress,kind === "request_group_review" ? () => false : isCancelled);
-  if(result.status!=="completed")throw bad(result.last_error ?? "Operation paused. Resume the saved job.",409);
+  if(result.status!=="completed") {
+    if (kind === "request_group_review") {
+      const primaryCommitted = !["queued","primary"].includes(result.phase);
+      throw Object.assign(new Error(result.last_error ?? "Attendance review paused."), {
+        statusCode: 503, expose: true,
+        code: primaryCommitted ? "MAINTENANCE_RESUME_REQUIRED" : "ATTENDANCE_REVIEW_LOCK_TIMEOUT",
+        jobId: result.id, phase: result.phase, jobKind: kind, primaryCommitted,
+      });
+    }
+    throw bad(result.last_error ?? "Operation paused. Resume the saved job.",409);
+  }
   return result.result as T;
 }
 
