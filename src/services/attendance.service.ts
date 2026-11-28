@@ -11144,6 +11144,16 @@ export async function refreshAttendanceFinalResultsWithClient(
 
   if (batch) return [];
 
+  return readRefreshedAttendanceFinalResultsWithClient(client, schoolYearId, options.logConsistencyViolation !== false);
+}
+
+// Read the same response after a checkpointed refresh without running the
+// school-year write query again.
+export async function readRefreshedAttendanceFinalResultsWithClient(
+  client: PoolClient,
+  schoolYearId: string | null,
+  logConsistencyViolation = true,
+) {
   const currentResult = await client.query<AttendanceFinalResultRecord>(
     `
       SELECT *
@@ -11161,7 +11171,7 @@ export async function refreshAttendanceFinalResultsWithClient(
     "attendance_final_results",
     schoolYearId,
     undefined,
-    options.logConsistencyViolation !== false,
+    logConsistencyViolation,
   );
   return attachExpectedEventConsistencyWarnings(currentResult.rows, violations, "attendance_final_results");
 }
