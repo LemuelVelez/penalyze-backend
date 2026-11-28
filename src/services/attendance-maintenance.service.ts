@@ -14,7 +14,13 @@ const EVENT_REFRESH_BATCH_SIZE = 50;
 const EVENT_REFRESH_PHASES = ["refresh_final_results", "refresh_calculations", "refresh_penalties"];
 type EventRefreshCursor = { scopeIndex?:number; offset?:number; refreshBatchSize?:number };
 export function smallerEventRefreshCursor(job: MaintenanceJob) {
-  if (!["final_result_event_batch", "attendance_import_save", "request_group_review"].includes(job.kind) || !EVENT_REFRESH_PHASES.includes(job.phase)) return null;
+  if (!["final_result_event_batch", "attendance_import_save", "request_group_review"].includes(job.kind)) return null;
+  if (job.phase === "sync_absences") {
+    const cursor = job.cursor as EventRefreshCursor;
+    const size = cursor.refreshBatchSize ?? 25;
+    return size > 1 ? {...cursor,refreshBatchSize:Math.max(1,Math.floor(size/2))} : null;
+  }
+  if (!EVENT_REFRESH_PHASES.includes(job.phase)) return null;
   const state = job.state as State;
   const cursor = job.cursor as EventRefreshCursor;
   const remaining = (state.refreshKeys?.length ?? 0) - (state.refreshOffset ?? 0);
@@ -110,7 +116,7 @@ export function attendanceMaintenanceHandler(kind:string):JobHandler {
       const schoolYearId=scope.schoolYearId ?? undefined;
       if(phase === "sync_absences") {
         const ids=scope.studentIds ?? [];
-        const chunk=ids.slice(state.offset,state.offset+25);
+        const chunk=ids.slice(state.offset,state.offset+((job.cursor as EventRefreshCursor).refreshBatchSize ?? 25));
         if(chunk.length){const synced=await syncAbsencesForStudents(client,chunk,schoolYearId,scope.scopeFines,true);if(kind==="attendance_import_save"){const fines=new Map((state.fines??[]).map(fine=>[fine.id,fine]));for(const fine of synced.fines)fines.set(fine.id,fine);state.fines=[...fines.values()];}}
         state.offset+=chunk.length;
         percent=25+25*(ids.length ? state.offset/ids.length : 1);message=`Absences synchronized: ${state.offset} / ${ids.length}`;

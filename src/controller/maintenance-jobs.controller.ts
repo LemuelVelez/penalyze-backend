@@ -1,7 +1,7 @@
 import type { Request, Response, NextFunction } from "express";
 import type { AuthenticatedRequest } from "./auth.controller";
 import { prepareProgressStream, writeProgressStreamMessage } from "../lib/progress-stream";
-import { cancelJob, claimJob, createOrGetJob, getJob, listJobs, runJob } from "../services/maintenance-jobs.service";
+import { cancelJob, claimJob, createOrGetJob, getJob, listJobs, runJob, safeError } from "../services/maintenance-jobs.service";
 
 function uuid(value: unknown, optional = false): string | undefined {
   if (optional && (value === undefined || value === null || value === "")) return undefined;
@@ -33,9 +33,13 @@ export async function run(req: Request,res: Response,next: NextFunction) {
       keepAlive.unref();
     }
     const job = await runJob(id,progress => writeProgressStreamMessage(res,{type:"progress",progress}),cancelled,claimed);
-    if (!cancelled()) { writeProgressStreamMessage(res,{type:"success",message:"Maintenance completed.",data:job}); res.end(); }
+    if (!cancelled()) {
+      if (job.status !== "completed") writeProgressStreamMessage(res,{type:"error",message:job.last_error ?? "Maintenance paused. Resume from the saved checkpoint."});
+      else writeProgressStreamMessage(res,{type:"success",message:"Maintenance completed.",data:job});
+      res.end();
+    }
   } catch (error) {
     if (!res.headersSent) { if (!cancelled()) next(error); }
-    else { res.locals.auditOutcome = "failed"; if (!cancelled()) { writeProgressStreamMessage(res,{type:"error",message:"Maintenance job could not finish. Press Resume to continue."}); res.end(); } }
+    else { res.locals.auditOutcome = "failed"; if (!cancelled()) { writeProgressStreamMessage(res,{type:"error",message:safeError(error)}); res.end(); } }
   } finally { if (keepAlive) clearInterval(keepAlive); req.off("aborted",mark); res.off("close",mark); }
 }

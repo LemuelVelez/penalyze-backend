@@ -39,36 +39,31 @@ async function attachFinalResultEventDetails(
   activeSchoolYearId: string | null,
   report: ProgressCallback,
 ) {
-  const schoolYearIds = [...new Set(rows.map((row) => row.school_year_id).filter((id): id is string => Boolean(id)))];
+  const schoolYearIds = [...new Set(rows.map((row) => row.school_year_id ?? null))];
   if (activeSchoolYearId && schoolYearIds.includes(activeSchoolYearId)) {
     schoolYearIds.splice(schoolYearIds.indexOf(activeSchoolYearId), 1);
     schoolYearIds.unshift(activeSchoolYearId);
   }
   const detailsById = new Map<string, Pick<AttendanceFinalResultRecord, "missed_events" | "event_details">>();
   let completed = 0;
-  let unavailable = 0;
   for (const schoolYearId of schoolYearIds) {
-    try {
+    {
       const detailed = await listAttendanceFinalResults({
-        schoolYearId, studentId, limit: 1000, offset: 0,
+        schoolYearId: schoolYearId ?? undefined, studentId, limit: 1000, offset: 0,
         includeMissedEvents: true, includeEventDetails: true,
       });
       for (const row of detailed) detailsById.set(String(row.id), { missed_events: row.missed_events, event_details: row.event_details });
-    } catch (error) {
-      unavailable++;
-      console.error(`Public student event details failed for school year ${schoolYearId}; returning summary only.`, error);
     }
     completed++;
     report({
       percent: 66 + Math.round(14 * completed / schoolYearIds.length),
       message: "Checking event details...",
-      detail: `${completed} of ${schoolYearIds.length} school year(s) checked.${unavailable ? " Saved summaries will be used where details are unavailable." : ""}`,
+      detail: `${completed} of ${schoolYearIds.length} school year(s) checked.`,
     });
   }
   return rows.map((row) => {
     const details = detailsById.get(String(row.id));
-    if (!details) return row;
-    if (!Array.isArray(details.event_details)) return { ...row, ...details };
+    if (!details || !Array.isArray(details.event_details)) throw Object.assign(new Error("Current attendance event details are unavailable. Try again shortly."), { statusCode: 503, expose: true });
     const eventDetails = details.event_details;
     const missedEvents = eventDetails.filter((event) => !event.attended);
     const attendedEvents = eventDetails.length - missedEvents.length;

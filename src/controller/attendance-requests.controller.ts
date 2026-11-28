@@ -221,7 +221,7 @@ function getReviewSuccessMessage(result: Awaited<ReturnType<typeof reviewAttenda
         ? "No-participation declaration approved."
         : "No-participation declaration rejected."
       : result.request?.status === "approved"
-        ? "Attendance request approved."
+        ? `Attendance request approved. ${result.appliedEventCount ?? 0} event(s) applied.`
         : "Attendance request rejected.";
 }
 
@@ -361,6 +361,7 @@ export async function reviewRequestGroupWithProgress(
         rejectedCount: result.rejectedCount,
         autoClosedCount: result.autoClosedCount,
         createdAttendanceCount: result.createdAttendanceCount,
+        appliedEventCount: result.appliedEventCount,
         updatedRowCount: result.updatedRowCount,
         removedExemptedEventCount: result.removedExemptedEventCount,
         requestIds: result.requests.map((r) => r.id),

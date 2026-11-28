@@ -10,7 +10,7 @@ import type {
   AttendanceRequestType,
   SchoolSemester,
 } from "../database/model/schema.model";
-import { pool, query, withTransaction, withJobTransaction } from "../lib/db";
+import { pool, jobPool, query, withTransaction, withJobTransaction } from "../lib/db";
 import {
   attendanceEventRosterScopeCteSql,
   attendanceStudentKeySql,
@@ -74,6 +74,7 @@ export type AttendanceRequestGroupReviewResult = {
   rejectedCount: number;
   autoClosedCount: number;
   createdAttendanceCount: number;
+  appliedEventCount: number;
   updatedRowCount: number;
   removedExemptedEventCount: number;
 };
@@ -1058,14 +1059,13 @@ async function confirmApprovedEventAttendance(
   eventId: string,
   reviewerId: string | null,
 ) {
-  const existing = await client.query(
+  await client.query(
     `UPDATE attendance_student_event_overrides
      SET attended = TRUE, updated_by = $4::uuid, updated_at = NOW()
      WHERE school_year_id = $1::uuid AND event_id = $3::uuid
        AND ${attendanceStudentKeySql("student_key")} = ${attendanceStudentKeySql("$2::text")}`,
     [schoolYearId, studentId, eventId, reviewerId],
   );
-  if (existing.rowCount) return;
   await client.query(
     `INSERT INTO attendance_student_event_overrides AS existing
        (school_year_id, student_key, event_id, attended, updated_by)
@@ -1233,7 +1233,7 @@ async function addApprovedManualAttendance(
 
   await removeSupersededZeroAttendance(client, request.school_year_id, studentId);
 
-  return { createdAttendanceCount, studentId };
+  return { createdAttendanceCount, studentId, appliedEventCount: events.length };
 }
 
 
@@ -1306,43 +1306,29 @@ function approvedAttendanceRepairCandidatesSql() {
       AND ($2::text IS NULL OR ${attendanceStudentKeySql("ar.student_id")} = ${attendanceStudentKeySql("$2::text")})
     ORDER BY ar.school_year_id, ${attendanceStudentKeySql("ar.student_id")}, are.event_id, COALESCE(ar.reviewed_at, ar.updated_at) DESC, ar.id DESC
   ), candidates AS (
-    SELECT approval.*,
-      GREATEST(approval.reviewed_at, (
-        SELECT MAX(o.updated_at) FROM attendance_student_event_overrides o
-        WHERE o.school_year_id = approval.school_year_id AND o.event_id = approval.event_id
-          AND ${attendanceStudentKeySql("o.student_key")} = approval.student_key AND o.attended = TRUE
-      )) AS refresh_after,
-      NOT EXISTS (
-        SELECT 1 FROM attendance_student_event_overrides o
-        WHERE o.school_year_id = approval.school_year_id AND o.event_id = approval.event_id
-          AND ${attendanceStudentKeySql("o.student_key")} = approval.student_key AND o.attended = TRUE
-      ) OR EXISTS (
-        SELECT 1 FROM attendance_student_event_overrides o
-        WHERE o.school_year_id = approval.school_year_id AND o.event_id = approval.event_id
-          AND ${attendanceStudentKeySql("o.student_key")} = approval.student_key AND o.attended = FALSE
-      ) AS needs_confirmation
+    SELECT approval.*, GREATEST(approval.reviewed_at, latest.updated_at) AS refresh_after,
+      (latest.id IS NULL OR (latest.attended = FALSE AND latest.updated_at <= approval.reviewed_at)
+        OR (latest.attended = TRUE AND NOT EXISTS (
+          SELECT 1 FROM attendance_student_event_overrides canonical
+          WHERE canonical.school_year_id=approval.school_year_id AND canonical.event_id=approval.event_id
+            AND canonical.student_key=approval.student_key AND canonical.attended=TRUE))) AS needs_confirmation
     FROM latest_approvals approval
-    WHERE NOT EXISTS (
-      SELECT 1 FROM attendance_student_event_overrides o
-      WHERE o.school_year_id = approval.school_year_id AND o.event_id = approval.event_id
-        AND ${attendanceStudentKeySql("o.student_key")} = approval.student_key
-        AND o.attended = FALSE AND o.updated_at > approval.reviewed_at
-    )
+    LEFT JOIN LATERAL (
+      SELECT o.id,o.attended,o.updated_at FROM attendance_student_event_overrides o
+      WHERE o.school_year_id=approval.school_year_id AND o.event_id=approval.event_id
+        AND ${attendanceStudentKeySql("o.student_key")}=approval.student_key
+      ORDER BY o.updated_at DESC,o.id DESC LIMIT 1
+    ) latest ON TRUE
   ) SELECT * FROM candidates c
-  WHERE c.needs_confirmation OR NOT EXISTS (
-    SELECT 1 FROM attendance_final_results afr
-    WHERE afr.school_year_id = c.school_year_id AND afr.import_id IS NULL
-      AND ${attendanceStudentKeySql("afr.student_id")} = c.student_key AND afr.updated_at >= c.refresh_after
-  ) OR NOT EXISTS (
-    SELECT 1 FROM calculation_results cr
-    WHERE cr.school_year_id = c.school_year_id AND cr.calculation_scope_key = 'school_year'
-      AND ${attendanceStudentKeySql("cr.student_id")} = c.student_key AND cr.calculated_at >= c.refresh_after
-  )`;
+  WHERE NOT EXISTS (SELECT 1 FROM approved_attendance_recovery r
+    WHERE r.school_year_id=c.school_year_id AND r.student_key=c.student_key AND r.event_id=c.event_id
+      AND r.processed_at >= c.refresh_after)`;
 }
 
 const ACTIVE_ATTENDANCE_JOB_SQL = `SELECT EXISTS (
-  SELECT 1 FROM maintenance_jobs WHERE status = 'running'
-    AND heartbeat_at >= clock_timestamp() - INTERVAL '5 minutes'
+  SELECT 1 FROM maintenance_jobs WHERE (status = 'running'
+    AND heartbeat_at >= clock_timestamp() - INTERVAL '5 minutes')
+    OR (kind IN ('masterlist_reconcile','masterlist_presence_rebuild') AND status IN ('pending','running','paused'))
 ) AS busy`;
 
 async function repairApprovedAttendanceScope(client: PoolClient, scope: ApprovedAttendanceRepairScope) {
@@ -1353,6 +1339,14 @@ async function repairApprovedAttendanceScope(client: PoolClient, scope: Approved
   await client.query("SET LOCAL application_name = 'penalyze: approved attendance recovery'");
   const { rows } = await client.query<ApprovedAttendanceRepairEvent>(`${approvedAttendanceRepairCandidatesSql()} ORDER BY reviewed_at DESC`, [scope.school_year_id, scope.student_id]);
   if (!rows.length) return true;
+  const markProcessed = async () => {
+    await client.query(`INSERT INTO approved_attendance_recovery(school_year_id,student_key,event_id,processed_at)
+      SELECT $1::uuid,${attendanceStudentKeySql("$2::text")},event_id,clock_timestamp()
+      FROM unnest($3::uuid[]) AS events(event_id)
+      ON CONFLICT (school_year_id,student_key,event_id) DO UPDATE SET processed_at=EXCLUDED.processed_at`,
+      [scope.school_year_id,scope.student_id,rows.map(row=>row.event_id)]);
+    return true;
+  };
 
   const masterlistActive = await isMasterlistActiveForSchoolYear(client, scope.school_year_id);
   const master = masterlistActive ? (await client.query<StudentMasterlistRecord>(
@@ -1363,7 +1357,7 @@ async function repairApprovedAttendanceScope(client: PoolClient, scope: Approved
     console.warn("Approved attendance recovery skipped:", { reason, ...scope, event_id: eventId });
   if (masterlistActive && !master) {
     for (const row of rows) warnSkipped("student not found on active masterlist", row.event_id);
-    return true;
+    return markProcessed();
   }
   const studentId = master?.student_number ?? scope.student_id;
   const savedProfile = !masterlistActive ? (await client.query<{ college: string | null; year_level: string | null }>(
@@ -1376,7 +1370,7 @@ async function repairApprovedAttendanceScope(client: PoolClient, scope: Approved
   const yearLevelKey = normalizeYearLevelKey(master ? master.year_level : savedProfile?.year_level ?? rows[0].year_level);
   if (!collegeKey || isPlaceholderStudentNumber(studentId)) {
     for (const row of rows) warnSkipped(!collegeKey ? "college unresolved" : "placeholder student ID", row.event_id);
-    return true;
+    return markProcessed();
   }
   const eventIds = rows.map((row) => row.event_id);
   const roster = await getRequestableEventIds(client, scope.school_year_id, studentId, collegeKey, eventIds, true);
@@ -1398,27 +1392,27 @@ async function repairApprovedAttendanceScope(client: PoolClient, scope: Approved
     }
     return true;
   });
-  if (!repairable.length) return true;
   for (const row of repairable) {
     if (row.needs_confirmation) {
       await confirmApprovedEventAttendance(client, scope.school_year_id, studentId, row.event_id, row.reviewed_by);
     }
   }
-  await removeSupersededZeroAttendance(client, scope.school_year_id, studentId);
+  if (repairable.length) await removeSupersededZeroAttendance(client, scope.school_year_id, studentId);
   const refreshStudentIds = [...new Set([scope.student_id, studentId])];
   await syncAbsencesForStudents(client, refreshStudentIds, scope.school_year_id, true, true);
   await refreshDerivedAttendanceResultsForStudentsWithClient(client, [scope.school_year_id], refreshStudentIds);
-  return true;
+  return markProcessed();
 }
 
 // Retry persisted candidates on later sweeps rather than waiting for the lock.
 export async function recoverApprovedAttendanceRequests() {
-  const busy = await query<{ busy: boolean }>(ACTIVE_ATTENDANCE_JOB_SQL);
+  if (jobPool.waitingCount || jobPool.totalCount - jobPool.idleCount > 0) return;
+  const busy = await jobPool.query<{ busy: boolean }>(ACTIVE_ATTENDANCE_JOB_SQL);
   if (busy.rows[0]?.busy) return;
-  const { rows } = await query<ApprovedAttendanceRepairScope>(
+  const { rows } = await jobPool.query<ApprovedAttendanceRepairScope>(
     `SELECT DISTINCT school_year_id, student_key AS student_id
      FROM (${approvedAttendanceRepairCandidatesSql()}) repair
-     ORDER BY school_year_id, student_id`,
+     ORDER BY school_year_id, student_id LIMIT 10`,
     [null, null],
   );
   for (const scope of rows) {
@@ -1656,7 +1650,7 @@ async function resolveRequestEventsForApproval(
     const requestableIds = await getRequestableEventIds(
       client,
       request.school_year_id,
-      request.student_id,
+      master?.student_number ?? request.student_id,
       collegeKey,
       ids,
       true,
@@ -1672,6 +1666,7 @@ async function resolveRequestEventsForApproval(
     }
   }
 
+  if (!remaining.rows.length && !applied.requestsClosed) throw createHttpError("No requested events can be applied. Check the event roster and exemptions before approving.", 409);
   return {
     events: remaining.rows,
     removedEventNames: applied.removedByRequest.get(request.id) ?? [],
@@ -2051,6 +2046,7 @@ export async function reviewAttendanceRequest(
     }
 
     let createdAttendanceCount = 0;
+    let appliedEventCount = 0;
     let updatedRowCount = 0;
     let removedExemptedEventCount = 0;
     if (status === "approved") {
@@ -2106,6 +2102,7 @@ export async function reviewAttendanceRequest(
         if (resolved.autoClosed) {
           return {
             createdAttendanceCount: 0,
+            appliedEventCount: 0,
             updatedRowCount: 0,
             requestType: request.request_type,
             removedExemptedEventCount,
@@ -2134,6 +2131,7 @@ export async function reviewAttendanceRequest(
         );
 
         createdAttendanceCount = approvedAttendance.createdAttendanceCount;
+        appliedEventCount = approvedAttendance.appliedEventCount;
         const refreshStudentIds = [...new Set([request.student_id, approvedAttendance.studentId])];
 
         emit({
@@ -2207,6 +2205,7 @@ export async function reviewAttendanceRequest(
 
     return {
       createdAttendanceCount,
+      appliedEventCount,
       updatedRowCount,
       requestType: request.request_type,
       removedExemptedEventCount,
@@ -2235,6 +2234,7 @@ export async function reviewAttendanceRequest(
     : {
         request,
         createdAttendanceCount: result.createdAttendanceCount,
+        appliedEventCount: result.appliedEventCount,
         removedExemptedEventCount: result.removedExemptedEventCount,
         autoClosedByExemption: result.autoClosedByExemption,
       };
@@ -2361,6 +2361,7 @@ export async function reviewAttendanceRequestGroup(
     let rejectedCount = 0;
     let autoClosedCount = 0;
     let createdAttendanceCount = 0;
+    let appliedEventCount = 0;
     let updatedRowCount = 0;
     let removedExemptedEventCount = 0;
     const approvedIds: string[] = [];
@@ -2483,6 +2484,7 @@ export async function reviewAttendanceRequestGroup(
           }),
         );
         createdAttendanceCount += approvedAttendance.createdAttendanceCount;
+        appliedEventCount += approvedAttendance.appliedEventCount;
         addRefreshIds(request.school_year_id, request.student_id, approvedAttendance.studentId);
         approvedIds.push(request.id);
         approvedEventSchoolYearIds.add(request.school_year_id);
@@ -2563,6 +2565,7 @@ export async function reviewAttendanceRequestGroup(
       rejectedCount,
       autoClosedCount,
       createdAttendanceCount,
+      appliedEventCount,
       updatedRowCount,
       removedExemptedEventCount,
     };

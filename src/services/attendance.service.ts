@@ -2616,7 +2616,7 @@ function hasMasterlistScopeSql(schoolYear: string) {
 }
 
 function scopedAttendanceStudentKeySql(value: string, schoolYear: string) {
-  return `(CASE WHEN ${hasMasterlistScopeSql(schoolYear)} THEN LOWER(public.masterlist_student_number_key(${value})) ELSE LOWER(TRIM(${value})) END)`;
+  return `(CASE WHEN ${hasMasterlistScopeSql(schoolYear)} THEN LOWER(public.masterlist_student_number_key(${value})) ELSE ${attendanceStudentKeySql(value)} END)`;
 }
 
 function canonicalStudentsCteSql(masterlistKeysParam?: string) {
@@ -2631,7 +2631,7 @@ function canonicalStudentsCteSql(masterlistKeysParam?: string) {
   return `canonical_students AS (
     SELECT DISTINCT ON (scope.masterlist_scope, student_key)
       s.*, scope.masterlist_scope,
-      CASE WHEN scope.masterlist_scope THEN LOWER(public.masterlist_student_number_key(s.student_id)) ELSE LOWER(TRIM(s.student_id)) END AS student_key
+      CASE WHEN scope.masterlist_scope THEN LOWER(public.masterlist_student_number_key(s.student_id)) ELSE ${attendanceStudentKeySql("s.student_id")} END AS student_key
     FROM students s CROSS JOIN (VALUES (TRUE), (FALSE)) AS scope(masterlist_scope)
     WHERE NULLIF(TRIM(s.student_id), '') IS NOT NULL
     ORDER BY scope.masterlist_scope, student_key, s.updated_at DESC, s.created_at DESC, s.id DESC
@@ -2674,6 +2674,13 @@ export function getStudentEventOverrideExclusionSql(
       AND ${attendanceStudentIdsEqualSql("excluded_override.student_key", studentIdSql)}
       AND excluded_override.event_id = ${eventIdSql}
       AND excluded_override.attended = FALSE
+      AND NOT EXISTS (
+        SELECT 1 FROM attendance_student_event_overrides newer
+        WHERE newer.school_year_id IS NOT DISTINCT FROM excluded_override.school_year_id
+          AND newer.event_id = excluded_override.event_id
+          AND ${attendanceStudentIdsEqualSql("newer.student_key", "excluded_override.student_key")}
+          AND (newer.updated_at, newer.id) > (excluded_override.updated_at, excluded_override.id)
+      )
   )`;
 }
 
@@ -2810,7 +2817,9 @@ export function attendanceEventRosterScopeCteSql(schoolYearParam?: string, event
     FROM attendance_student_event_overrides correction
     JOIN student_masterlist override_ml ON override_ml.school_year_id = correction.school_year_id
       AND override_ml.student_number_key = public.masterlist_student_number_key(correction.student_key)
-    WHERE correction.attended = TRUE AND ${hasMasterlistScopeSql("correction.school_year_id")}
+    WHERE correction.attended = TRUE
+      AND ${getStudentEventOverrideExclusionSql("correction.school_year_id", "correction.student_key", "correction.event_id")}
+      AND ${hasMasterlistScopeSql("correction.school_year_id")}
       AND ${getCanonicalCollegeKeySql("override_ml", "override_ml")} IS NOT NULL
       AND ${getEventStudentExemptionFilterSql("correction.event_id", "override_ml.year_level_key", getCanonicalCollegeKeySql("override_ml", "override_ml"))}
       ${scope("correction")} ${legacyGate}
@@ -8397,7 +8406,9 @@ export function getDenominatorEventScopeCtesSql() {
     FROM attendance_student_event_overrides correction
     JOIN student_masterlist override_ml ON override_ml.school_year_id = correction.school_year_id
       AND override_ml.student_number_key = public.masterlist_student_number_key(correction.student_key)
-    WHERE correction.attended = TRUE AND ${hasMasterlistScopeSql("correction.school_year_id")}
+    WHERE correction.attended = TRUE
+      AND ${getStudentEventOverrideExclusionSql("correction.school_year_id", "correction.student_key", "correction.event_id")}
+      AND ${hasMasterlistScopeSql("correction.school_year_id")}
       AND ${getCanonicalCollegeKeySql("override_ml", "override_ml")} IS NOT NULL
       AND ${getEventStudentExemptionFilterSql("correction.event_id", "override_ml.year_level_key", getCanonicalCollegeKeySql("override_ml", "override_ml"))}
       AND ($1::uuid IS NULL OR correction.school_year_id = $1::uuid)
@@ -8449,6 +8460,7 @@ function masterlistRosterSourcesSql(schoolYearParam: string, eventIdsParam?: str
     JOIN student_masterlist ml ON ml.school_year_id = correction.school_year_id
       AND ml.student_number_key = public.masterlist_student_number_key(correction.student_key)
     WHERE ${activeGate} AND correction.school_year_id = ${schoolYearParam}::uuid ${eventFilter("correction.event_id")} AND correction.attended = TRUE
+      AND ${getStudentEventOverrideExclusionSql("correction.school_year_id", "correction.student_key", "correction.event_id")}
       AND ${getEventStudentExemptionFilterSql("correction.event_id", "ml.year_level_key", college)}
   )`;
 }
@@ -8598,6 +8610,10 @@ function overrideOnlyAttendanceRecordsSql(batchParam?: string, fullScope = "TRUE
     ) approval ON TRUE
     CROSS JOIN LATERAL (SELECT COALESCE(NULLIF(TRIM(profile.college), ''), approval.college) AS college) resolved_profile
     WHERE ${fullScope} AND (correction.attended = TRUE OR approval.id IS NOT NULL)
+      AND NOT EXISTS (SELECT 1 FROM attendance_student_event_overrides newer
+        WHERE newer.school_year_id IS NOT DISTINCT FROM correction.school_year_id AND newer.event_id=correction.event_id
+          AND ${attendanceStudentIdsEqualSql("newer.student_key", "correction.student_key")}
+          AND (newer.updated_at,newer.id) > (correction.updated_at,correction.id))
       AND ($1::uuid IS NULL OR correction.school_year_id = $1::uuid)
       ${masterlistRefreshFilter("correction", batchParam, "student_key")}
       AND NOT ${hasMasterlistScopeSql("correction.school_year_id")}
@@ -11530,7 +11546,7 @@ export async function updateAttendanceFinalResultProfile(
               UNION ALL
               SELECT 1 FROM fines WHERE LOWER(TRIM(student_id)) = LOWER(TRIM($1))
               UNION ALL
-              SELECT 1 FROM attendance_student_event_overrides WHERE student_key = LOWER(TRIM($1))
+              SELECT 1 FROM attendance_student_event_overrides WHERE ${attendanceStudentKeySql("student_key")} = ${attendanceStudentKeySql("$1::text")}
             ) AS exists
           `,
           [targetStudentId],
@@ -11561,7 +11577,7 @@ export async function updateAttendanceFinalResultProfile(
           WHERE LOWER(TRIM(student_id)) IN (LOWER(TRIM($1)), LOWER(TRIM($2)))
           UNION ALL
           SELECT school_year_id FROM attendance_student_event_overrides
-          WHERE student_key IN (LOWER(TRIM($1)), LOWER(TRIM($2)))
+          WHERE ${attendanceStudentKeySql("student_key")} IN (${attendanceStudentKeySql("$1::text")}, ${attendanceStudentKeySql("$2::text")})
         ) scoped_years
       `,
       [originalStudentId, targetStudentId],
@@ -11832,20 +11848,25 @@ export async function updateAttendanceFinalResultProfile(
             school_year_id, student_key, event_id, attended, updated_by,
             created_at, updated_at
           )
-          SELECT school_year_id, LOWER(TRIM($1::text)), event_id, attended,
+          SELECT DISTINCT ON (school_year_id,event_id) school_year_id, ${attendanceStudentKeySql("$1::text")}, event_id, attended,
                  updated_by, created_at, updated_at
           FROM attendance_student_event_overrides
-          WHERE student_key = LOWER(TRIM($2::text))
-          ON CONFLICT (school_year_id, student_key, event_id) DO NOTHING
+          WHERE ${attendanceStudentKeySql("student_key")} = ${attendanceStudentKeySql("$2::text")}
+            AND ${attendanceStudentKeySql("$1::text")} <> ${attendanceStudentKeySql("$2::text")}
+          ORDER BY school_year_id,event_id,updated_at DESC,id DESC
+          ON CONFLICT (school_year_id, student_key, event_id) DO UPDATE
+            SET attended=EXCLUDED.attended,updated_by=EXCLUDED.updated_by,updated_at=EXCLUDED.updated_at
+            WHERE attendance_student_event_overrides.updated_at < EXCLUDED.updated_at
         `,
         [targetStudentId, originalStudentId],
       );
       await client.query(
         `
           DELETE FROM attendance_student_event_overrides
-          WHERE student_key = LOWER(TRIM($1::text))
+          WHERE ${attendanceStudentKeySql("student_key")} = ${attendanceStudentKeySql("$1::text")}
+            AND ${attendanceStudentKeySql("$1::text")} <> ${attendanceStudentKeySql("$2::text")}
         `,
-        [originalStudentId],
+        [originalStudentId,targetStudentId],
       );
     } else if (targetStudentId !== originalStudentId) {
       // Only the capitalization changed: normalize stored ID copies without
@@ -12112,7 +12133,7 @@ export async function planScopedStudentRefreshKeys(
     SELECT DISTINCT public.masterlist_student_number_key(student_id) AS student_key
     FROM unnest($1::text[]) AS requested(student_id)
     WHERE public.masterlist_student_number_key(student_id) <> ''
-    ORDER BY student_key`, [attendanceKeys]);
+    ORDER BY student_key`, [...new Set([...studentIds, ...attendanceKeys])]);
   return rows.length ? rows.map((row) => row.student_key) : null;
 }
 
@@ -12381,7 +12402,7 @@ export async function listAttendanceFinalResults(
           WHERE o.school_year_id IS NOT DISTINCT FROM afr.school_year_id
             AND ${attendanceStudentIdsEqualSql("o.student_key", "afr.student_id")}
             AND o.event_id = roster.event_id
-          ORDER BY o.attended ASC, o.updated_at DESC, o.id DESC LIMIT 1
+          ORDER BY o.updated_at DESC, o.id DESC LIMIT 1
         ) correction ON TRUE
         WHERE roster.school_year_id IS NOT DISTINCT FROM afr.school_year_id
           AND roster.college_key = afr.college_key
@@ -12489,6 +12510,7 @@ export async function listAttendanceFinalResults(
           JOIN student_masterlist override_ml ON override_ml.school_year_id = correction.school_year_id
             AND override_ml.student_number_key = public.masterlist_student_number_key(correction.student_key)
           WHERE correction.school_year_id = afr.school_year_id AND correction.attended = TRUE
+            AND ${getStudentEventOverrideExclusionSql("correction.school_year_id", "correction.student_key", "correction.event_id")}
             AND ${hasMasterlistScopeSql("correction.school_year_id")}
             AND ${getCanonicalCollegeKeySql("override_ml", "override_ml")} = afr.college_key
             AND ${getEventStudentExemptionFilterSql("correction.event_id", "override_ml.year_level_key", getCanonicalCollegeKeySql("override_ml", "override_ml"))}
@@ -12504,7 +12526,7 @@ export async function listAttendanceFinalResults(
           WHERE o.school_year_id ${schoolYearParam ? `= ${schoolYearParam}::uuid` : "IS NOT DISTINCT FROM afr.school_year_id"}
             AND ${attendanceStudentIdsEqualSql("o.student_key", "afr.student_id")}
             AND o.event_id = roster.event_id
-          ORDER BY o.attended ASC, o.updated_at DESC, o.id DESC LIMIT 1
+          ORDER BY o.updated_at DESC, o.id DESC LIMIT 1
         ) correction ON TRUE
         LEFT JOIN LATERAL (
           SELECT source_record.source,

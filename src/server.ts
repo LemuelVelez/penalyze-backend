@@ -1,6 +1,9 @@
 import "dotenv/config";
+process.on("unhandledRejection", error => console.error("Unhandled rejection:", error));
+process.on("uncaughtException", error => console.error("Uncaught exception:", error));
+
 import * as maintenanceJobs from "./controller/maintenance-jobs.controller";
-import { recoverMaintenanceJobs } from "./services/maintenance-jobs.service";
+import { recoverMaintenanceJobs, recoverCommittedRequestReview } from "./services/maintenance-jobs.service";
 import { recoverApprovedAttendanceRequests } from "./services/attendance-requests.service";
 import * as masterlist from "./controller/masterlist.controller";
 import express, { NextFunction, Request, Response } from "express";
@@ -155,30 +158,27 @@ const attendanceBatchUpload = attendanceUpload.fields([
   { name: "file", maxCount: 10 },
 ]);
 
-const PORT = Number(process.env.PORT ?? 3000);
+const configuredPort = Number(process.env.PORT ?? 3000);
+const PORT = Number.isInteger(configuredPort) && configuredPort > 0 && configuredPort <= 65535 ? configuredPort : 3000;
 const DEFAULT_FRONTEND_ORIGINS = ["http://localhost:5173", "http://localhost:8081"];
 function normalizeConfiguredOrigin(value: string): string {
-  try {
-    const parsed = new URL(value);
-    if (parsed.username || parsed.password || parsed.pathname !== "/" || parsed.search || parsed.hash ||
+  const parsed = new URL(value.trim());
+  if (parsed.username || parsed.password || parsed.pathname !== "/" || parsed.search || parsed.hash ||
       !["http:", "https:"].includes(parsed.protocol) ||
-      (process.env.NODE_ENV === "production" && parsed.protocol !== "https:")) {
-      throw new Error("Invalid origin");
-    }
-    return parsed.origin;
-  } catch {
-    throw new Error(`Invalid configured origin: ${value}`);
-  }
+      (process.env.NODE_ENV === "production" && parsed.protocol !== "https:")) throw new Error("Invalid origin");
+  return parsed.origin.toLowerCase();
 }
 function parseAllowedOrigins(): string[] {
-  const configured = process.env.FRONTEND_ORIGINS?.trim() ||
-    process.env.FRONTEND_URL?.trim() || process.env.Frontend_URL?.trim() || "";
-  const fromEnv = configured.split(",").map((value) => value.trim()).filter(Boolean);
-  const list = process.env.NODE_ENV === "production" ? fromEnv : [...fromEnv, ...DEFAULT_FRONTEND_ORIGINS];
-  if (process.env.NODE_ENV === "production" && !list.length) {
-    throw new Error("FRONTEND_ORIGINS must be configured explicitly in production.");
+  const configured = [process.env.FRONTEND_ORIGINS, process.env.FRONTEND_URL, process.env.Frontend_URL];
+  const list = configured.flatMap(value => (value ?? "").split(",")).map(value => value.trim()).filter(Boolean);
+  if (process.env.NODE_ENV !== "production") list.push(...DEFAULT_FRONTEND_ORIGINS);
+  const origins = new Set<string>();
+  for (const value of list) {
+    try { origins.add(normalizeConfiguredOrigin(value)); }
+    catch { console.warn("Ignoring invalid configured frontend origin."); }
   }
-  return Array.from(new Set(list.map(normalizeConfiguredOrigin)));
+  if (!origins.size) console.warn("No valid frontend origins configured; cross-origin API access is disabled.");
+  return [...origins];
 }
 const ALLOWED_ORIGINS = parseAllowedOrigins();
 const configuredApiOrigin = process.env.BACKEND_URL?.trim() || process.env.Backend_URL?.trim() || "";
@@ -187,12 +187,19 @@ if (configuredApiOrigin) {
   try { API_ORIGIN = normalizeConfiguredOrigin(configuredApiOrigin); }
   catch { console.warn("Ignoring an invalid backend origin for CORS."); }
 }
+const rejectedOrigins = new Set<string>();
 
 app.use((req: Request, res: Response, next: NextFunction) => {
   const origin = req.get("origin") ?? "";
-  const allowed = ALLOWED_ORIGINS.includes(origin) || (API_ORIGIN !== "" && origin === API_ORIGIN);
+  let normalizedOrigin = "";
+  try { normalizedOrigin = normalizeConfiguredOrigin(origin); } catch { /* reject invalid request origins */ }
+  const allowed = ALLOWED_ORIGINS.includes(normalizedOrigin) || (API_ORIGIN !== "" && normalizedOrigin === API_ORIGIN);
   res.vary("Origin");
   if (origin && !allowed) {
+    if (!rejectedOrigins.has(origin) && rejectedOrigins.size < 1000) {
+      rejectedOrigins.add(origin);
+      console.warn("Rejected CORS origin:", JSON.stringify(origin));
+    }
     res.status(403).json({ message: "Origin not allowed." });
     return;
   }
@@ -638,6 +645,7 @@ app.listen(PORT, () => {
   // immediately compete with maintenance jobs as the API comes online.
   const sweepApprovedAttendance = async () => {
     try {
+      await recoverCommittedRequestReview();
       await recoverApprovedAttendanceRequests();
     } catch (error) {
       console.error("Approved attendance recovery failed:", error);

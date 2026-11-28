@@ -4,7 +4,7 @@ import { setImmediate, setTimeout } from "node:timers/promises";
 import type { PoolClient } from "pg";
 import type { AttendanceImportProgress, MaintenanceJob } from "../database/model/schema.model";
 import { jobPool, query, withJobTransaction } from "../lib/db";
-import { tryLockAttendanceAbsenceSync } from "./attendance.service";
+import { tryLockAttendanceAbsenceSync, listAttendanceAbsenceSyncLockHolders } from "./attendance.service";
 import { planMasterlistMaintenance, stepMasterlistMaintenance, smallerMasterlistRefreshCursor, reconciliationStage, type MasterlistProgress } from "./masterlist.service";
 
 type JobPlan = { total: number; phase: string; cursor: object; state: object };
@@ -36,11 +36,20 @@ export async function createOrGetJob(kind: string, schoolYearId: string | null, 
     // statement obtains the winner under READ COMMITTED after a conflict.
     const inserted = await client.query<MaintenanceJob>(`INSERT INTO maintenance_jobs(kind,school_year_id,input,created_by) VALUES($1,$2,$3::jsonb,$4) ON CONFLICT DO NOTHING RETURNING *`,[kind,schoolYearId,JSON.stringify(input ?? null),actor ?? null]);
     if (inserted.rows[0]) return normalized(inserted.rows[0]);
-    const existing = await client.query<MaintenanceJob>(`SELECT * FROM maintenance_jobs WHERE kind=$1 AND school_year_id IS NOT DISTINCT FROM $2::uuid AND ${openStatus}`,[kind,schoolYearId]);
+    const existing = await client.query<MaintenanceJob>(`SELECT * FROM maintenance_jobs WHERE kind=$1 AND school_year_id IS NOT DISTINCT FROM $2::uuid AND ${openStatus} FOR UPDATE`,[kind,schoolYearId]);
     if (!existing.rows[0]) throw bad("The previous job just finished. Try again.",409);
     if (input != null) {
       const same = await client.query<{same:boolean}>("SELECT input IS NOT DISTINCT FROM $2::jsonb AS same FROM maintenance_jobs WHERE id=$1",[existing.rows[0].id,JSON.stringify(input)]);
-      if(!same.rows[0]?.same) throw bad("Another saved operation is open. Resume it before submitting a new operation.",409);
+      if(!same.rows[0]?.same) {
+        const old = existing.rows[0];
+        if (kind === "request_group_review" && ["queued","primary"].includes(old.phase) && ["failed","paused","pending"].includes(old.status)) {
+          // The primary transaction has not committed; abandoning it cannot lose approved attendance.
+          await client.query("UPDATE maintenance_jobs SET status='cancelled',runner_token=NULL,updated_at=clock_timestamp() WHERE id=$1",[old.id]);
+          const replacement = await client.query<MaintenanceJob>("INSERT INTO maintenance_jobs(kind,school_year_id,input,created_by) VALUES($1,$2,$3::jsonb,$4) RETURNING *",[kind,schoolYearId,JSON.stringify(input),actor ?? null]);
+          return normalized(replacement.rows[0]);
+        }
+        throw bad("Another saved operation is open. Resume it before submitting a new operation.",409);
+      }
     }
     return normalized(existing.rows[0]);
   });
@@ -56,14 +65,17 @@ export async function listJobs(filters: { kind?: string; schoolYearId?: string; 
 }
 export async function claimJob(id: string) {
   const token = randomUUID();
-  const job = await withJobTransaction(async client => (await client.query<MaintenanceJob>(`WITH available AS (SELECT id FROM maintenance_jobs WHERE id=$1 AND (status IN ('pending','paused','failed') OR (status='running' AND heartbeat_at < clock_timestamp() - INTERVAL '5 minutes')) FOR UPDATE SKIP LOCKED) UPDATE maintenance_jobs j SET status='running',runner_token=$2,heartbeat_at=clock_timestamp(),updated_at=clock_timestamp(),started_at=COALESCE(j.started_at,NOW()),attempts=j.attempts+1,last_error=NULL FROM available WHERE j.id=available.id RETURNING j.*`,[id,token])).rows[0]);
+  const job = await withJobTransaction(async client => (await client.query<MaintenanceJob>(`WITH available AS (SELECT id FROM maintenance_jobs WHERE id=$1 AND (status IN ('pending','paused','failed') OR (status='running' AND heartbeat_at < clock_timestamp() - INTERVAL '5 minutes')) FOR UPDATE SKIP LOCKED) UPDATE maintenance_jobs j SET phase=CASE WHEN j.kind IN ('masterlist_reconcile','masterlist_presence_rebuild') AND j.phase<>'queued' AND j.state->>'version' IS DISTINCT FROM '3' THEN 'queued' ELSE j.phase END,
+    state=CASE WHEN j.kind IN ('masterlist_reconcile','masterlist_presence_rebuild') AND j.state->>'version' IS DISTINCT FROM '3' THEN '{}'::jsonb ELSE j.state END,
+    cursor=CASE WHEN j.kind IN ('masterlist_reconcile','masterlist_presence_rebuild') AND j.state->>'version' IS DISTINCT FROM '3' THEN '{}'::jsonb ELSE j.cursor END,
+    status='running',runner_token=$2,heartbeat_at=clock_timestamp(),updated_at=clock_timestamp(),started_at=COALESCE(j.started_at,NOW()),attempts=j.attempts+1,last_error=NULL FROM available WHERE j.id=available.id RETURNING j.*`,[id,token])).rows[0]);
   if (!job) throw conflict();
   return normalized(job);
 }
-function safeError(error: unknown) {
+export function safeError(error: unknown) {
   const raw = error as {code?:string;expose?:boolean;message?:string};
   const code = typeof raw?.code === "string" && /^[0-9A-Z]{5}$/.test(raw.code) ? ` (${raw.code})` : "";
-  return raw?.expose && raw.message ? `${raw.message}${code}` : `Maintenance step failed${code}. Press Resume to continue from the saved checkpoint.`;
+  return raw?.expose && raw.message ? `${raw.message}${code}` : `Maintenance step failed${code}. ${raw?.code === "57014" ? "Database statement timed out." : raw?.code === "55P03" ? "Another transaction holds a database lock." : "See API logs for the database error."} Press Resume to continue from the saved checkpoint.`;
 }
 export async function runJob(id: string, onProgress?: (progress: JobProgress) => void, isCancelled: () => boolean = () => false, claimed?: MaintenanceJob): Promise<MaintenanceJob> {
   let job = claimed ?? await claimJob(id);
@@ -81,9 +93,16 @@ export async function runJob(id: string, onProgress?: (progress: JobProgress) =>
           const current = (await client.query<MaintenanceJob>("SELECT * FROM maintenance_jobs WHERE id=$1 FOR UPDATE",[id])).rows[0];
           if (!current || current.runner_token !== token || current.status !== "running") throw conflict();
           if (!acquired) {
+            if (lockRetries >= 14) {
+              const holders = await listAttendanceAbsenceSyncLockHolders(client);
+              const detail = holders.map(holder=>`${holder.application_name || "PostgreSQL session"} (PID ${holder.pid ?? "unknown"})`).join(", ");
+              const message = `Attendance synchronization advisory lock is held by ${detail || "another attendance operation"}. Resume after it finishes.`;
+              return (await client.query<MaintenanceJob>("UPDATE maintenance_jobs SET status='paused',last_error=$3,message=$3,runner_token=NULL,updated_at=clock_timestamp() WHERE id=$1 AND runner_token=$2 RETURNING *",[id,token,message])).rows[0];
+            }
             await client.query("UPDATE maintenance_jobs SET heartbeat_at=clock_timestamp(),updated_at=clock_timestamp() WHERE id=$1 AND runner_token=$2",[id,token]);
             return null;
           }
+          await client.query("SELECT set_config('application_name',$1,true)",[`penalyze: ${current.kind} ${current.phase}`]);
           // Plan has its own checkpoint; no plan or step is replayed after commit.
           const step: JobStep = current.phase === "queued"
             ? {...await handler.plan(client,current),done:false,processed:0,percent:0,message:"Maintenance planned."}
@@ -94,7 +113,7 @@ export async function runJob(id: string, onProgress?: (progress: JobProgress) =>
         const code = (error as {code?:string})?.code;
         const smaller = code === "57014" ? (smallerMasterlistRefreshCursor(job) ?? smallerEventRefreshCursor(job)) : null;
         if (smaller && !isCancelled()) {
-          const message = `Database query timed out. Retrying this checkpoint with ${smaller.refreshBatchSize} student keys per batch.`;
+          const message = `Database query timed out. Retrying this checkpoint with ${smaller.refreshBatchSize} rows or student keys per batch.`;
           // The failed transaction was rolled back. Only save the reduced batch
           // size, leaving all previously committed data and offsets unchanged.
           const saved = await withJobTransaction(async client => (await client.query<MaintenanceJob>(
@@ -117,9 +136,17 @@ export async function runJob(id: string, onProgress?: (progress: JobProgress) =>
         if (isCancelled() && (code === "57014" || code === "55P03")) break;
         throw error;
       }
+      if (!checkpoint) {
+        if (++lockRetries >= 15) {
+          const message = "Attendance synchronization advisory lock is held by another attendance operation. Resume after it finishes.";
+          const paused = (await jobPool.query<MaintenanceJob>("UPDATE maintenance_jobs SET status='paused',last_error=$3,message=$3,runner_token=NULL,updated_at=clock_timestamp() WHERE id=$1 AND runner_token=$2 RETURNING *",[id,token,message])).rows[0];
+          return paused ? normalized(paused) : getJob(id);
+        }
+        emit("Waiting for another attendance operation…"); await setTimeout(2000); continue;
+      }
       lockRetries = 0;
-      if (!checkpoint) { emit("Waiting for another attendance operation…"); await setTimeout(2000); continue; }
       job = normalized(checkpoint);
+      if (job.status === "paused") { emit(job.last_error ?? "Maintenance paused."); return job; }
       if (job.status === "completed") { emit(job.message ?? "Maintenance completed.","finalize"); return job; }
       emit(job.message ?? "Checkpoint saved.",previousPhase === "queued" ? job.phase : previousPhase);
       await setImmediate();
@@ -153,7 +180,18 @@ export async function recoverMaintenanceJobs() {
 
 export async function runSubmittedJob<T>(kind:string,schoolYearId:string|null,input:unknown,actor?:string,onProgress?:(progress:JobProgress)=>void,isCancelled?:()=>boolean):Promise<T> {
   const job=await createOrGetJob(kind,schoolYearId,input,actor);
-  const result=await runJob(job.id,onProgress,isCancelled);
-  if(result.status!=="completed")throw bad("Operation paused. Resume the saved job.",409);
+  const result=await runJob(job.id,onProgress,kind === "request_group_review" ? () => false : isCancelled);
+  if(result.status!=="completed")throw bad(result.last_error ?? "Operation paused. Resume the saved job.",409);
   return result.result as T;
+}
+
+export async function recoverCommittedRequestReview() {
+  if (jobPool.waitingCount || jobPool.totalCount-jobPool.idleCount>0) return;
+  const {rows} = await jobPool.query<{id:string}>(`SELECT j.id FROM maintenance_jobs j
+    WHERE j.kind='request_group_review' AND j.phase NOT IN ('queued','primary')
+      AND (j.status='paused' OR (j.status='running' AND j.heartbeat_at<clock_timestamp()-INTERVAL '5 minutes')
+        OR (j.status='failed' AND j.updated_at<clock_timestamp()-INTERVAL '5 minutes'))
+      AND NOT EXISTS (SELECT 1 FROM maintenance_jobs m WHERE m.kind IN ('masterlist_reconcile','masterlist_presence_rebuild') AND m.status IN ('pending','running','paused'))
+    ORDER BY j.updated_at LIMIT 1`);
+  if (rows[0]) await runJob(rows[0].id);
 }

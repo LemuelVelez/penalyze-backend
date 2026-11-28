@@ -3,7 +3,7 @@ import type { PoolClient } from "pg";
 import * as XLSX from "xlsx";
 import type { MasterlistStatus, SchoolYearRecord, StudentMasterlistRecord, StudentMasterlistImportRecord, ParsedAttendanceRow, MaintenanceJob } from "../database/model/schema.model";
 import { pool, withTransaction } from "../lib/db";
-import { getSchoolYearMetadataLabels, validateXlsxContainer, normalizeYearLevelKey, normalizeCollegeKey, lockAttendanceAbsenceSync, refreshDerivedAttendanceResultsForSchoolYearsWithClient, refreshAttendanceFinalResultsWithClient, refreshCalculationResultsWithClient, prepareMasterlistDerivedRefresh, finishMasterlistDerivedRefresh, refreshPenaltyResultsForSchoolYearWithClient, listAttendanceFinalResults, listFinalAttendanceEventRoster, syncAbsencesForStudents, attendanceEventRosterScopeCteSql, attendanceEventParticipationCteSql } from "./attendance.service";
+import { getSchoolYearMetadataLabels, validateXlsxContainer, normalizeYearLevelKey, normalizeCollegeKey, getYearLevelKeySql, lockAttendanceAbsenceSync, refreshDerivedAttendanceResultsForSchoolYearsWithClient, refreshAttendanceFinalResultsWithClient, refreshCalculationResultsWithClient, prepareMasterlistDerivedRefresh, finishMasterlistDerivedRefresh, refreshPenaltyResultsForSchoolYearWithClient, listAttendanceFinalResults, listFinalAttendanceEventRoster, syncAbsencesForStudents, attendanceEventRosterScopeCteSql, attendanceEventParticipationCteSql } from "./attendance.service";
 import { getAttendanceRecordVisibilitySql } from "./attendance-result-visibility";
 import { normalizeAttendanceStudentKey, normalizeStudentNumberKey, normalizeNameKey, normalizeProgram, cleanProgram, collegeForProgram, parseStudentNumberParts, isPlaceholderStudentNumber, nameTokens, nameTokensAgree, nameKeysAgree, sharedNameTokenCount, nameTokenSignatures, repairNameMojibake, surnameTokensOverlap, joinedGivenNamesAgree, masterlistNameMatchRank, masterlistNameSignatures, studentIdSimilarity, programInitials } from "./masterlist-normalize";
 
@@ -226,17 +226,18 @@ type ReconcileState = {
   sourceProfiles: Record<string, string[]>;
   matched: string[];
   totals: number[];
-  derivedUpdates: ReconcileUpdate;
+  version: 3;
   mapping: { old: string; target: string }[];
   studentIds: string[];
   refreshKeys?: string[];
 };
-type ReconcileCursor = { id?: string; tableIndex: number; offset?: number; refreshOffset?: number; refreshBatchSize?: number };
+type ReconcileCursor = { id?: string; tableIndex: number; offset?: number; refreshOffset?: number; refreshBatchSize?: number; subphase?: string };
 // Older approvals omitted masterlist_status. Recover only persisted manual rows
 // that can be tied to an approved request, event and exact masterlist identity.
 // Never recreate deleted rows or override a later officer attendance correction.
-async function repairApprovedAttendanceSources(client: PoolClient, schoolYearId: string) {
+async function repairApprovedAttendanceSources(client: PoolClient, schoolYearId: string, afterId: string | null, limit: number) {
   const result = await client.query(`
+    WITH batch AS MATERIALIZED (SELECT id FROM manual_attendance_records WHERE school_year_id=$1 AND ($2::uuid IS NULL OR id>$2) ORDER BY id LIMIT $3)
     UPDATE manual_attendance_records mar
     SET student_id = ml.student_number, name = ml.full_name, college = ml.college,
         program = ml.program, year_level = ml.year_level, masterlist_status = 'matched_by_id',
@@ -246,20 +247,20 @@ async function repairApprovedAttendanceSources(client: PoolClient, schoolYearId:
           || jsonb_build_object('reconciledStudentNumber', ml.student_number),
         updated_at = NOW()
     FROM student_masterlist ml
-    WHERE mar.school_year_id = $1 AND ml.school_year_id = mar.school_year_id
-      AND ml.student_number_key = public.masterlist_student_number_key(mar.student_id)
+    WHERE mar.id IN (SELECT id FROM batch) AND mar.school_year_id = $1 AND ml.school_year_id = mar.school_year_id
+      AND ml.student_number_key = public.masterlist_student_number_key(COALESCE(NULLIF(mar.masterlist_original->>'reconciledStudentNumber',''),mar.student_id))
       AND mar.attendance_type = 'manual' AND mar.event_id IS NOT NULL
-      AND (mar.masterlist_status IS NULL OR mar.masterlist_status = 'no_masterlist')
+      AND (mar.masterlist_status IS NULL OR mar.masterlist_status IN ('no_masterlist','unmatched'))
       AND EXISTS (
         SELECT 1 FROM attendance_requests ar
         JOIN attendance_request_events are ON are.request_id = ar.id AND are.event_id = mar.event_id
         JOIN attendance_events ae ON ae.id = are.event_id AND ae.school_year_id = ar.school_year_id
         WHERE ar.school_year_id = mar.school_year_id AND ar.status = 'approved'
           AND ar.request_type = 'event_review'
-          AND public.masterlist_student_number_key(ar.student_id) = ml.student_number_key
-          AND mar.remarks = 'Approved attendance request. Evidence: ' || are.evidence_url
+          AND (public.masterlist_student_number_key(ar.student_id) = ml.student_number_key OR (mar.masterlist_original->>'reconciledStudentNumber' IS NOT NULL AND mar.remarks = 'Approved attendance request (' || ar.id::text || ').'))
+          AND (mar.remarks = 'Approved attendance request. Evidence: ' || are.evidence_url OR mar.remarks = 'Approved attendance request (' || ar.id::text || ').')
       )
-  `, [schoolYearId]);
+  `, [schoolYearId,afterId,limit]);
   return result.rowCount ?? 0;
 }
 
@@ -272,7 +273,7 @@ async function planReconciliation(client: PoolClient, schoolYear: SchoolYearReco
     const count = await client.query<{ count: string }>(`SELECT COUNT(*) AS count FROM ${table} WHERE school_year_id=$1${visibility}`, [schoolYear.id]);
     totals.push(Number(count.rows[0].count));
   }
-  return { summary: initialSummary(schoolYear,index), seen: [], aliases: {}, changed: [], unresolvedAliases: [], sourceProfiles: {}, matched: [], totals, derivedUpdates: [], mapping: [], studentIds: [] };
+  return { summary: initialSummary(schoolYear,index), seen: [], aliases: {}, changed: [], unresolvedAliases: [], sourceProfiles: {}, matched: [], totals, version: 3, mapping: [], studentIds: [] };
 }
 async function absenceStudentIds(client: PoolClient, schoolYearId: string) {
   const rows = (await client.query<{ student_id: string }>(`SELECT student_number AS student_id FROM student_masterlist WHERE school_year_id=$1 UNION SELECT DISTINCT ar.student_id FROM attendance_records ar WHERE school_year_id=$1 AND ${getAttendanceRecordVisibilitySql("ar")} AND ar.masterlist_status IS DISTINCT FROM 'unmatched'`, [schoolYearId])).rows;
@@ -295,6 +296,7 @@ function reconciliationStage(phase: string): MasterlistProgress["stage"] {
 export { reconciliationStage };
 async function reconcileStep(client: PoolClient, schoolYear: SchoolYearRecord, phase: string, cursor: ReconcileCursor, state: ReconcileState, rebuild: boolean, cache: MasterlistCache = new Map(), checkpointRefresh = false) {
   const summary = state.summary;
+  const batchSize = cursor.refreshBatchSize ?? MASTERLIST_CHUNK_SIZE;
   const index = await loadMasterlist(client, schoolYear.id, cache);
   if (!index.rows.length) throw bad("Upload a masterlist before reconciling.");
   const seen = new Set(state.seen), changed = new Set(state.changed), unresolvedAliases = new Set(state.unresolvedAliases), matched = new Set(state.matched);
@@ -323,8 +325,8 @@ async function reconcileStep(client: PoolClient, schoolYear: SchoolYearRecord, p
   } else if (phase.startsWith("reconcile:") || phase.startsWith("dedupe:")) {
     const table = scopedTables[cursor.tableIndex];
     if (!table) throw new Error("Invalid reconciliation table checkpoint.");
-    if (phase === "reconcile:manual_attendance_records" && !cursor.id) {
-      summary.recordsUpdated += await repairApprovedAttendanceSources(client, schoolYear.id);
+    if (phase === "reconcile:manual_attendance_records") {
+      summary.recordsUpdated += await repairApprovedAttendanceSources(client, schoolYear.id,cursor.id ?? null,batchSize);
     }
     const full = profileTables.includes(table);
     const isSource = table === "attendance_records" || table === "manual_attendance_records";
@@ -333,27 +335,9 @@ async function reconcileStep(client: PoolClient, schoolYear: SchoolYearRecord, p
     total = state.totals[cursor.tableIndex];
     const grandTotal = state.totals.reduce((sum,count)=>sum+count,0);
     const completed = state.totals.slice(0,cursor.tableIndex).reduce((sum,count)=>sum+count,0);
-    const updates: ReconcileUpdate = phase.startsWith("dedupe:") ? state.derivedUpdates : [];
-    if (phase.startsWith("dedupe:")) {
-    const scope = table === "attendance_final_results" ? ", t.import_id" : table === "calculation_results" ? ", t.calculation_scope_key" : "";
-    if (["attendance_final_results", "calculation_results", "penalty_results"].includes(table)) {
-      const data = JSON.stringify(updates);
-      // Retain one derived record per unique key before updating IDs, prioritizing settled penalties.
-      const ranking = `WITH changes AS (SELECT * FROM jsonb_to_recordset($2::jsonb) AS x(id uuid,student_id text)), ranked AS (SELECT t.id, first_value(t.id) OVER w AS keep_id,row_number() OVER w AS rn FROM ${table} t LEFT JOIN changes c ON c.id=t.id WHERE t.school_year_id=$1 WINDOW w AS (PARTITION BY LOWER(public.masterlist_student_number_key(COALESCE(c.student_id,t.student_id)))${scope} ORDER BY ${table === "penalty_results" ? "CASE t.status WHEN 'paid' THEN 0 WHEN 'waived' THEN 1 ELSE 2 END," : ""} t.updated_at DESC,t.id DESC))`;
-      if (table !== "penalty_results") await client.query(`${ranking} UPDATE penalty_results p SET source_record_id=r.keep_id FROM ranked r WHERE r.rn>1 AND p.school_year_id=$1 AND p.source_table='${table}' AND p.source_record_id=r.id`, [schoolYear.id,data]);
-      const merged = await client.query(`${ranking} DELETE FROM ${table} t USING ranked r WHERE r.rn>1 AND t.id=r.id AND t.school_year_id=$1`, [schoolYear.id,data]);
-      summary.recordsUpdated += merged.rowCount ?? 0;
-    }
-      // Deduplicate before changing unique derived keys; keep ranking and its updates atomic.
-      for (let i=0; i<updates.length; i+=MASTERLIST_CHUNK_SIZE) {
-        const chunk = updates.slice(i,i+MASTERLIST_CHUNK_SIZE);
-      const result = await client.query(`UPDATE ${table} t SET student_id=x.student_id,name=x.name${full ? ",year_level=x.year_level,program=x.program,college=x.college" : ""}${isSource ? ",masterlist_original=x.masterlist_original,masterlist_status=x.masterlist_status" : ""},updated_at=NOW() FROM jsonb_to_recordset($2::jsonb) AS x(id uuid,student_id text,name text,year_level text,program text,college text,masterlist_original jsonb,masterlist_status text) WHERE t.id=x.id AND t.school_year_id=$1`, [schoolYear.id,JSON.stringify(chunk)]);
-      summary.recordsUpdated += result.rowCount ?? 0;
-      }
-      state.derivedUpdates = [];
-      processed = total; nextTable();
-    } else {
-      const rows: Existing[] = (await client.query<Existing>(`SELECT id,student_id,name,${isSource ? "masterlist_original,masterlist_status," : ""}${full ? "program,college,year_level" : "NULL::text AS program,NULL::text AS college,NULL::text AS year_level"} FROM ${table} WHERE school_year_id=$1${visibility} AND ($2::uuid IS NULL OR id>$2) ORDER BY id LIMIT ${MASTERLIST_CHUNK_SIZE}`, [schoolYear.id,cursor.id ?? null])).rows;
+    const updates: ReconcileUpdate = [];
+    {
+      const rows: Existing[] = (await client.query<Existing>(`SELECT id,student_id,name,${isSource ? "masterlist_original,masterlist_status," : ""}${full ? "program,college,year_level" : "NULL::text AS program,NULL::text AS college,NULL::text AS year_level"} FROM ${table} WHERE school_year_id=$1${visibility} AND ($2::uuid IS NULL OR id>$2) ORDER BY id LIMIT ${batchSize}`, [schoolYear.id,cursor.id ?? null])).rows;
       for (const row of rows) {
         const original = row.masterlist_original ?? { studentId: row.student_id, name: row.name, program: row.program ?? undefined, college: row.college ?? undefined, yearLevel: row.year_level ?? undefined };
         const profileKey = JSON.stringify([original.studentId, original.name, original.reconciledStudentNumber ?? "", original.college, original.program, original.yearLevel]);
@@ -372,6 +356,7 @@ async function reconcileStep(client: PoolClient, schoolYear: SchoolYearRecord, p
         if (!seen.has(key)) { seen.add(key); if (resolution.status === "matched_by_id") summary.matchedById++; else if (resolution.status === "matched_by_partial_id") summary.matchedByPartialId++; else if (resolution.status === "matched_by_name") summary.matchedByName++; else if (resolution.status === "id_name_mismatch") summary.idNameMismatches++; else summary.unmatched++; }
         const m = resolution.master;
         if (!m) {
+          if (table === "manual_attendance_records" && original.reconciledStudentNumber && row.masterlist_status === "matched_by_id") continue;
           if (isSource) unresolvedAliases.add(normalizeStudentNumberKey(original.studentId).toLowerCase());
           if (isSource && (row.masterlist_status !== "unmatched" || !row.masterlist_original)) {
             updates.push({ ...row, student_id: original.studentId, name: original.name, college: original.college ?? null, program: original.program ?? null, year_level: original.yearLevel ?? null, masterlist_original: original, masterlist_status: "unmatched" });
@@ -388,29 +373,48 @@ async function reconcileStep(client: PoolClient, schoolYear: SchoolYearRecord, p
           const targets = aliases.get(alias) ?? new Set<string>(); targets.add(m.student_number); aliases.set(alias, targets);
         }
         const resolvedName = m.full_name;
-        if (row.student_id === m.student_number && row.name === resolvedName && (!full || (row.program === m.program && row.college === m.college && row.year_level === m.year_level)) && (!isSource || (row.masterlist_original && row.masterlist_status === resolution.status))) continue;
-        changed.add(m.student_number);
-        updates.push({ id: row.id, student_id: m.student_number, name: resolvedName, year_level: m.year_level, program: m.program, college: m.college, ...(isSource ? { masterlist_original: original, masterlist_status: resolution.status } : {}) });
+        if (!isDerived && row.student_id === m.student_number && row.name === resolvedName && (!full || (row.program === m.program && row.college === m.college && row.year_level === m.year_level)) && (!isSource || (row.masterlist_original && row.masterlist_status === resolution.status))) continue;
+        if (row.student_id !== m.student_number || row.name !== resolvedName || (full && (row.program !== m.program || row.college !== m.college || row.year_level !== m.year_level))) changed.add(m.student_number);
+        updates.push({ id: row.id, student_id: m.student_number, name: resolvedName, year_level: m.year_level, program: m.program, college: m.college, ...(isSource ? { masterlist_original: {...original, reconciledStudentNumber: m.student_number}, masterlist_status: resolution.status } : {}) });
       }
-      if (isDerived) state.derivedUpdates.push(...updates);
-      else if (updates.length) {
+      if (isDerived && updates.length) {
+        const scope = table === "attendance_final_results" ? ", t.import_id" : table === "calculation_results" ? ", t.calculation_scope_key" : "";
+        const data = JSON.stringify(updates);
+        // Only rank destinations touched by this checkpoint. A later chunk
+        // that maps another alias to the same destination merges it then.
+        const ranking = `WITH changes AS MATERIALIZED (SELECT * FROM jsonb_to_recordset($2::jsonb) AS x(id uuid,student_id text)),
+          targets AS MATERIALIZED (SELECT DISTINCT public.masterlist_student_number_key(student_id) AS key FROM changes),
+          ranked AS (SELECT t.id, first_value(t.id) OVER w AS keep_id,row_number() OVER w AS rn
+            FROM ${table} t LEFT JOIN changes c ON c.id=t.id
+            WHERE t.school_year_id=$1 AND (c.id IS NOT NULL OR public.masterlist_student_number_key(t.student_id) IN (SELECT key FROM targets))
+            WINDOW w AS (PARTITION BY public.masterlist_student_number_key(COALESCE(c.student_id,t.student_id))${scope}
+              ORDER BY ${table === "penalty_results" ? "CASE t.status WHEN 'paid' THEN 0 WHEN 'waived' THEN 1 ELSE 2 END," : ""} t.updated_at DESC,t.id DESC))`;
+        if (table !== "penalty_results") await client.query(`${ranking} UPDATE penalty_results p SET source_record_id=r.keep_id FROM ranked r WHERE r.rn>1 AND p.school_year_id=$1 AND p.source_table='${table}' AND p.source_record_id=r.id`, [schoolYear.id,data]);
+        const merged = await client.query(`${ranking} DELETE FROM ${table} t USING ranked r WHERE r.rn>1 AND t.id=r.id AND t.school_year_id=$1`, [schoolYear.id,data]);
+        summary.recordsUpdated += merged.rowCount ?? 0;
+      }
+      if (updates.length) {
         const chunk = updates;
-      const result = await client.query(`UPDATE ${table} t SET student_id=x.student_id,name=x.name${full ? ",year_level=x.year_level,program=x.program,college=x.college" : ""}${isSource ? ",masterlist_original=x.masterlist_original,masterlist_status=x.masterlist_status" : ""},updated_at=NOW() FROM jsonb_to_recordset($2::jsonb) AS x(id uuid,student_id text,name text,year_level text,program text,college text,masterlist_original jsonb,masterlist_status text) WHERE t.id=x.id AND t.school_year_id=$1`, [schoolYear.id,JSON.stringify(chunk)]);
+      const result = await client.query(`UPDATE ${table} t SET student_id=x.student_id,name=x.name${full ? ",year_level=x.year_level,program=x.program,college=x.college" : ""}${isSource ? ",masterlist_original=x.masterlist_original,masterlist_status=x.masterlist_status" : ""},updated_at=NOW() FROM jsonb_to_recordset($2::jsonb) AS x(id uuid,student_id text,name text,year_level text,program text,college text,masterlist_original jsonb,masterlist_status text) WHERE t.id=x.id AND t.school_year_id=$1 AND (t.student_id,t.name${full ? ",t.year_level,t.program,t.college" : ""}${isSource ? ",t.masterlist_original,t.masterlist_status" : ""}) IS DISTINCT FROM (x.student_id,x.name${full ? ",x.year_level,x.program,x.college" : ""}${isSource ? ",x.masterlist_original,x.masterlist_status" : ""})`, [schoolYear.id,JSON.stringify(chunk)]);
       summary.recordsUpdated += result.rowCount ?? 0;
       }
       processed = (cursor.offset ?? 0) + rows.length;
-      if (rows.length < MASTERLIST_CHUNK_SIZE) {
-        if (isDerived) {nextPhase = `dedupe:${table}`; nextCursor = {tableIndex:cursor.tableIndex};}
-        else nextTable();
-      } else nextCursor = {tableIndex:cursor.tableIndex,id:rows[rows.length-1].id,offset:processed};
+      if (rows.length < batchSize) nextTable();
+      else nextCursor = {tableIndex:cursor.tableIndex,id:rows[rows.length-1].id,offset:processed,refreshBatchSize:batchSize};
     }
     percent = 10 + 50 * (grandTotal ? Math.min(1,(completed + Math.min(total,processed))/grandTotal) : 1);
     message = `Reconciling ${table}: ${processed} / ${total} rows`;
   } else if (phase === "remap_overrides") {
-  await client.query(`DELETE FROM fines f USING attendance_records ar WHERE f.attendance_record_id=ar.id
-    AND f.school_year_id=$1 AND ar.school_year_id=$1 AND ar.masterlist_status='unmatched' AND ${getAttendanceRecordVisibilitySql("ar")}`, [schoolYear.id]);
-  await client.query(`UPDATE attendance_records ar SET no_of_absences=0,updated_at=NOW()
-    WHERE ar.school_year_id=$1 AND ar.masterlist_status='unmatched' AND ar.no_of_absences<>0 AND ${getAttendanceRecordVisibilitySql("ar")}`, [schoolYear.id]);
+  if (!cursor.subphase || cursor.subphase === "cleanup") {
+    const ids = (await client.query<{id:string}>(`SELECT id FROM attendance_records ar WHERE school_year_id=$1 AND masterlist_status='unmatched' AND ${getAttendanceRecordVisibilitySql("ar")} AND ($2::uuid IS NULL OR id>$2) ORDER BY id LIMIT $3`, [schoolYear.id,cursor.id ?? null,batchSize])).rows.map(row=>row.id);
+    if (ids.length) {
+      await client.query("DELETE FROM fines WHERE school_year_id=$1 AND attendance_record_id=ANY($2::uuid[])", [schoolYear.id,ids]);
+      await client.query("UPDATE attendance_records SET no_of_absences=0,updated_at=NOW() WHERE id=ANY($1::uuid[]) AND no_of_absences<>0",[ids]);
+    }
+    nextCursor = ids.length === batchSize ? {tableIndex:0,subphase:"cleanup",id:ids[ids.length-1],refreshBatchSize:batchSize} : {tableIndex:0,subphase:"mapping",offset:0};
+    percent=60; message="Cleaning unmatched attendance sources.";
+  } else {
+  if (cursor.offset === 0 && !state.mapping.length) {
   const overrideKeys = (await client.query<{ student_key: string }>(
     "SELECT DISTINCT student_key FROM attendance_student_event_overrides WHERE school_year_id=$1", [schoolYear.id],
   )).rows;
@@ -421,26 +425,41 @@ async function reconcileStep(client: PoolClient, schoolYear: SchoolYearRecord, p
     const master = isPlaceholderStudentNumber(student_key) ? undefined : index.ids.get(key);
     if (master) aliases.set(alias, new Set([master.student_number]));
   }
-  const mapping = [...aliases].filter(([old, values]) => {
+  state.mapping = [...aliases].filter(([old, values]) => {
     const owner = index.ids.get(normalizeStudentNumberKey(old));
     return !owner || values.has(owner.student_number);
-  }).filter(([, values]) => values.size === 1).filter(([old]) => !unresolvedAliases.has(old)).map(([old, values]) => ({ old, target: normalizeStudentNumberKey([...values][0]).toLowerCase() }));
-  if (mapping.length) {
-    const data = JSON.stringify(mapping);
-    const rank = `WITH mapping AS (SELECT * FROM jsonb_to_recordset($2::jsonb) AS x(old text,target text)), ranked AS (SELECT o.id,ROW_NUMBER() OVER(PARTITION BY COALESCE(m.target,LOWER(public.masterlist_student_number_key(o.student_key))),o.event_id ORDER BY o.updated_at DESC,o.id DESC) AS rn FROM attendance_student_event_overrides o LEFT JOIN mapping m ON m.old=LOWER(public.masterlist_student_number_key(o.student_key)) WHERE o.school_year_id=$1)`;
-    const merged = await client.query(`${rank} DELETE FROM attendance_student_event_overrides o USING ranked r WHERE r.rn>1 AND o.id=r.id AND o.school_year_id=$1`, [schoolYear.id,data]);
+  }).filter(([, values]) => values.size === 1).filter(([old]) => !unresolvedAliases.has(old)).map(([old, values]) => ({ old, target: normalizeAttendanceStudentKey([...values][0]) }));
+  }
+  const mapping = state.mapping;
+  const targets = [...new Set(mapping.map(row=>row.target))].sort();
+  const offset = cursor.offset ?? 0;
+  const targetChunk = targets.slice(offset,offset+batchSize);
+  if (targetChunk.length) {
+    const data = JSON.stringify(mapping.filter(row=>targetChunk.includes(row.target)));
+    const rank = `WITH mapping AS (SELECT * FROM jsonb_to_recordset($2::jsonb) AS x(old text,target text)), ranked AS (SELECT o.id,ROW_NUMBER() OVER(PARTITION BY COALESCE(m.target,LOWER(public.masterlist_student_number_key(o.student_key))),o.event_id ORDER BY o.updated_at DESC,o.id DESC) AS rn FROM attendance_student_event_overrides o LEFT JOIN mapping m ON m.old=LOWER(public.masterlist_student_number_key(o.student_key)) WHERE o.school_year_id=$1 AND (m.old IS NOT NULL OR LOWER(public.masterlist_student_number_key(o.student_key))=ANY($3::text[])))`;
+    const merged = await client.query(`${rank} DELETE FROM attendance_student_event_overrides o USING ranked r WHERE r.rn>1 AND o.id=r.id AND o.school_year_id=$1`, [schoolYear.id,data,targetChunk]);
     summary.recordsUpdated += merged.rowCount ?? 0;
     const result = await client.query(`UPDATE attendance_student_event_overrides o SET student_key=m.target FROM jsonb_to_recordset($2::jsonb) AS m(old text,target text) WHERE o.school_year_id=$1 AND LOWER(public.masterlist_student_number_key(o.student_key))=m.old AND o.student_key<>m.target`, [schoolYear.id,data]);
     summary.recordsUpdated += result.rowCount ?? 0;
   }
-    state.mapping = mapping;
-    nextPhase = "update_students"; percent = 63; message = "Attendance overrides remapped.";
+    if (offset+targetChunk.length < targets.length) {
+      nextCursor={tableIndex:0,subphase:"mapping",offset:offset+targetChunk.length,refreshBatchSize:batchSize};
+      percent=61;message=`Remapping attendance overrides: ${offset+targetChunk.length} / ${targets.length}`;
+    } else {
+      nextPhase = "update_students"; nextCursor={tableIndex:0,offset:0}; percent = 63; message = "Attendance overrides remapped.";
+      seen.clear(); aliases.clear(); sourceProfiles.clear(); unresolvedAliases.clear();
+    }
+  }
   } else if (phase === "update_students") {
     const mapping = state.mapping;
+  const offset = cursor.offset ?? 0;
+  const profiles = index.rows.filter(row=>matched.has(row.student_number)).sort((a,b)=>a.id.localeCompare(b.id));
+  if (cursor.subphase !== "cleanup") {
+  const chunk = profiles.slice(offset,offset+batchSize);
   // Batch global profiles; old identifiers are retained whenever another school year references them.
-  if (matched.size) {
+  if (chunk.length) {
     await client.query("SELECT set_config('penalyze.masterlist_school_year',$1,true)",[schoolYear.id]);
-    const values = JSON.stringify(index.rows.filter(row => matched.has(row.student_number)));
+    const values = JSON.stringify(chunk);
     const inserted = await client.query<{student_id:string}>(`INSERT INTO students(student_id,name,year_level,program,college)
       SELECT m.student_number,m.full_name,m.year_level,m.program,m.college
       FROM jsonb_to_recordset($1::jsonb) AS m(student_number text,full_name text,year_level text,program text,college text)
@@ -452,28 +471,39 @@ async function reconcileStep(client: PoolClient, schoolYear: SchoolYearRecord, p
         AND (s.student_id,s.name,s.year_level,s.program,s.college) IS DISTINCT FROM (m.student_number,m.full_name,m.year_level,m.program,m.college)
         AND NOT EXISTS (${otherTermReferences("s.student_id", "$2::uuid")}) RETURNING s.student_id`, [values,schoolYear.id]);
     for (const student of [...inserted.rows,...updated.rows]) changed.add(student.student_id);
-    await client.query(`DELETE FROM students s USING jsonb_to_recordset($1::jsonb) AS m(old text,target text) WHERE LOWER(TRIM(s.student_id))=m.old AND m.old<>m.target AND NOT EXISTS (${scopedTables.map(t => `SELECT 1 FROM ${t} WHERE public.masterlist_student_number_key(student_id)=public.masterlist_student_number_key(m.old)`).join(" UNION ALL ")} UNION ALL SELECT 1 FROM attendance_student_event_overrides WHERE public.masterlist_student_number_key(student_key)=public.masterlist_student_number_key(m.old))`, [JSON.stringify(mapping)]);
+    await client.query(`DELETE FROM students s USING jsonb_to_recordset($1::jsonb) AS m(old text,target text) WHERE LOWER(TRIM(s.student_id))=m.old AND m.old<>m.target AND NOT EXISTS (${scopedTables.map(t => `SELECT 1 FROM ${t} WHERE public.masterlist_student_number_key(student_id)=public.masterlist_student_number_key(m.old)`).join(" UNION ALL ")} UNION ALL SELECT 1 FROM attendance_student_event_overrides WHERE public.masterlist_student_number_key(student_key)=public.masterlist_student_number_key(m.old))`, [JSON.stringify(mapping.filter(row=>chunk.some(profile=>normalizeStudentNumberKey(profile.student_number).toLowerCase()===row.target)))]);
   }
   await client.query("SELECT set_config('penalyze.masterlist_school_year','',true)");
-  await client.query(`DELETE FROM students s WHERE public.masterlist_student_number_key(s.student_id) LIKE '%-00000' OR TRIM(COALESCE(s.student_id,'')) = ''`);
+  nextCursor = offset+chunk.length < profiles.length ? {tableIndex:0,offset:offset+chunk.length,refreshBatchSize:batchSize} : {tableIndex:0,subphase:"cleanup"};
+  percent=65;message=`Updating student profiles: ${offset+chunk.length} / ${profiles.length}`;
+  } else {
+  const ids = (await client.query<{id:string}>(`SELECT id FROM students WHERE ($1::uuid IS NULL OR id>$1) ORDER BY id LIMIT $2`,[cursor.id ?? null,batchSize])).rows.map(row=>row.id);
+  await client.query(`DELETE FROM students s WHERE s.id=ANY($1::uuid[]) AND (public.masterlist_student_number_key(s.student_id) LIKE '%-00000' OR TRIM(COALESCE(s.student_id,'')) = '')`,[ids]);
   const sources = ["attendance_records", "manual_attendance_records"];
   const sourceReferences = (condition: string) => sources.map(t => `SELECT 1 FROM ${t} a WHERE a.school_year_id=$1 AND public.masterlist_student_number_key(a.student_id)=public.masterlist_student_number_key(s.student_id) AND ${condition}`).join(" UNION ALL ");
-  await client.query(`DELETE FROM students s WHERE NOT EXISTS (SELECT 1 FROM student_masterlist m WHERE m.school_year_id=$1 AND m.student_number_key=public.masterlist_student_number_key(s.student_id))
+  await client.query(`DELETE FROM students s WHERE s.id=ANY($2::uuid[]) AND NOT EXISTS (SELECT 1 FROM student_masterlist m WHERE m.school_year_id=$1 AND m.student_number_key=public.masterlist_student_number_key(s.student_id))
     AND EXISTS (${sourceReferences("a.masterlist_status='unmatched'")})
     AND NOT EXISTS (${sourceReferences("a.masterlist_status IS DISTINCT FROM 'unmatched'")})
-    AND NOT EXISTS (${otherTermReferences("s.student_id", "$1::uuid")})`, [schoolYear.id]);
+    AND NOT EXISTS (${otherTermReferences("s.student_id", "$1::uuid")})`, [schoolYear.id,ids]);
+  if (ids.length === batchSize) {
+    nextCursor={tableIndex:0,subphase:"cleanup",id:ids[ids.length-1],refreshBatchSize:batchSize};
+    percent=67;message="Cleaning obsolete student profiles.";
+  } else {
   summary.studentsUpdated = changed.size;
     if (rebuild) { state.studentIds = await absenceStudentIds(client,schoolYear.id); nextPhase = "sync_absences"; nextCursor = {tableIndex:0,offset:0}; }
     else {done = true; nextPhase = "finalize";}
     percent = 68; message = "Student profiles updated.";
+    matched.clear(); changed.clear(); state.mapping=[];
+  }
+  }
   } else if (phase === "sync_absences") {
     const offset = cursor.offset ?? 0;
-    const chunk = state.studentIds.slice(offset,offset+RESUMABLE_ABSENCE_CHUNK_SIZE);
+    const chunk = state.studentIds.slice(offset,offset+(cursor.refreshBatchSize ?? RESUMABLE_ABSENCE_CHUNK_SIZE));
     if (chunk.length) await syncAbsencesForStudents(client,chunk,schoolYear.id,true,true);
     processed = offset+chunk.length; total = state.studentIds.length;
     percent = 68+12*(total ? processed/total : 1); message = `Synced absences: ${processed} / ${total} students`;
-    nextCursor = {tableIndex:0,offset:processed};
-    if (processed>=total) nextPhase = "refresh_final_results";
+    nextCursor = {tableIndex:0,offset:processed,refreshBatchSize:cursor.refreshBatchSize};
+    if (processed>=total) {nextPhase = "refresh_final_results";nextCursor={tableIndex:0};state.studentIds=[];}
   } else if (phase === "refresh_final_results" || phase === "refresh_calculations" || phase === "refresh_penalties") {
     const final = phase === "refresh_final_results";
     const calculations = phase === "refresh_calculations";
@@ -536,10 +566,78 @@ export async function reconcileWithClient(client: PoolClient, schoolYear: School
     await yieldChunk(isCancelled);
   }
 }
+type StoredReconcileState = Pick<ReconcileState, "summary" | "totals" | "version"> & {
+  externalized: true; hasRefreshKeys: boolean; refreshKeyCount: number; entryCount: number;
+};
+type CheckpointEntry = { field: string; entry_key: string; value: unknown };
+const checkpointArrayFields = ["seen", "changed", "unresolvedAliases", "matched", "mapping", "studentIds", "refreshKeys"] as const;
+const checkpointMapFields = ["aliases", "sourceProfiles"] as const;
+function checkpointEntries(state: ReconcileState): CheckpointEntry[] {
+  const entries: CheckpointEntry[] = [];
+  for (const field of checkpointArrayFields) {
+    const list = state[field] ?? [];
+    for (const [i,value] of list.entries()) {
+      const key = field === "mapping" ? (value as ReconcileState["mapping"][number]).old
+        : field === "studentIds" || field === "refreshKeys" ? String(i).padStart(12,"0") : String(value);
+      entries.push({field,entry_key:key,value});
+    }
+  }
+  for (const field of checkpointMapFields) {
+    for (const [key,value] of Object.entries(state[field])) entries.push({field,entry_key:key,value});
+  }
+  return entries;
+}
+async function restoreReconcileCheckpoint(client: PoolClient, job: MaintenanceJob): Promise<ReconcileState | null> {
+  const raw = job.state as Partial<ReconcileState> & Partial<StoredReconcileState>;
+  if (!raw || raw.version !== 3 || !raw.summary?.schoolYear || raw.summary.schoolYear.id !== job.school_year_id ||
+      !Array.isArray(raw.totals) || raw.totals.length !== scopedTables.length) return null;
+  if (!raw.externalized) return raw as ReconcileState;
+  const {rows} = await client.query<CheckpointEntry>(`SELECT field,entry_key,value FROM masterlist_reconcile_checkpoint_entries WHERE job_id=$1 ORDER BY field,entry_key`,[job.id]);
+  if (rows.length !== raw.entryCount) return null;
+  const state: ReconcileState = {version:3,summary:raw.summary,totals:raw.totals,seen:[],changed:[],unresolvedAliases:[],matched:[],mapping:[],studentIds:[],aliases:{},sourceProfiles:{},...(raw.hasRefreshKeys ? {refreshKeys:[]} : {})};
+  for (const row of rows) {
+    if (row.field === "mapping") {
+      const value = row.value as ReconcileState["mapping"][number] | null;
+      if (!value || typeof value.old !== "string" || typeof value.target !== "string") return null;
+      state.mapping.push(value);
+    } else if (row.field === "aliases" || row.field === "sourceProfiles") {
+      if (!Array.isArray(row.value) || !row.value.every(value=>typeof value === "string")) return null;
+      Object.defineProperty(state[row.field],row.entry_key,{value:row.value,enumerable:true,writable:true,configurable:true});
+    } else if (row.field === "seen" || row.field === "changed" || row.field === "unresolvedAliases" || row.field === "matched" || row.field === "studentIds" || row.field === "refreshKeys") {
+      if (typeof row.value !== "string" || !state[row.field]) return null;
+      state[row.field]!.push(row.value);
+    } else return null;
+  }
+  if (raw.hasRefreshKeys && state.refreshKeys?.length !== raw.refreshKeyCount) return null;
+  return state;
+}
+async function persistReconcileCheckpoint(client: PoolClient, job: MaintenanceJob, previous: CheckpointEntry[], state: ReconcileState, done: boolean): Promise<StoredReconcileState> {
+  const entries = done ? [] : checkpointEntries(state);
+  const identity = (entry: CheckpointEntry) => JSON.stringify([entry.field,entry.entry_key]);
+  const before = new Map(previous.map(entry=>[identity(entry),entry]));
+  const changed: CheckpointEntry[] = [];
+  for (const entry of entries) {
+    const key = identity(entry);
+    const prior = before.get(key);
+    if (!prior || JSON.stringify(prior.value) !== JSON.stringify(entry.value)) changed.push(entry);
+    before.delete(key);
+  }
+  const removed = [...before.values()].map(({field,entry_key})=>({field,entry_key}));
+  for (let i=0;i<removed.length;i+=MASTERLIST_CHUNK_SIZE) {
+    await client.query(`DELETE FROM masterlist_reconcile_checkpoint_entries e USING jsonb_to_recordset($2::jsonb) AS x(field text,entry_key text) WHERE e.job_id=$1 AND e.field=x.field AND e.entry_key=x.entry_key`,[job.id,JSON.stringify(removed.slice(i,i+MASTERLIST_CHUNK_SIZE))]);
+  }
+  for (let i=0;i<changed.length;i+=MASTERLIST_CHUNK_SIZE) {
+    await client.query(`INSERT INTO masterlist_reconcile_checkpoint_entries(job_id,field,entry_key,value)
+      SELECT $1,x.field,x.entry_key,x.value FROM jsonb_to_recordset($2::jsonb) AS x(field text,entry_key text,value jsonb)
+      ON CONFLICT(job_id,field,entry_key) DO UPDATE SET value=EXCLUDED.value`,[job.id,JSON.stringify(changed.slice(i,i+MASTERLIST_CHUNK_SIZE))]);
+  }
+  return {version:3,summary:state.summary,totals:state.totals,externalized:true,hasRefreshKeys:!done && state.refreshKeys !== undefined,refreshKeyCount:done ? 0 : state.refreshKeys?.length ?? 0,entryCount:entries.length};
+}
 export async function planMasterlistMaintenance(client: PoolClient, job: MaintenanceJob) {
   const year = (await client.query<SchoolYearRecord>("SELECT * FROM school_years WHERE id=$1",[job.school_year_id])).rows[0];
   if (!isMasterlistSchoolYear(year)) throw bad("Invalid masterlist school year.");
   if (await getUploadCheckpoint(client,year.id)) throw bad("Resume or discard the unfinished masterlist upload first.");
+  await client.query("DELETE FROM masterlist_reconcile_checkpoint_entries WHERE job_id=$1",[job.id]);
   const state = await planReconciliation(client,year);
   return {total:state.totals.reduce((sum,count)=>sum+count,0),phase:job.kind === "masterlist_presence_rebuild" ? "normalize_masterlist" : `reconcile:${scopedTables[0]}`,cursor:{tableIndex:0},state};
 }
@@ -547,17 +645,36 @@ export async function planMasterlistMaintenance(client: PoolClient, job: Mainten
 // retry planning, the whole-term consistency audit, or other job kinds here.
 export function smallerMasterlistRefreshCursor(job: MaintenanceJob): ReconcileCursor | null {
   if (job.kind !== "masterlist_presence_rebuild" && job.kind !== "masterlist_reconcile") return null;
+  if (job.phase.startsWith("reconcile:") || job.phase.startsWith("dedupe:") || ["sync_absences","remap_overrides","update_students"].includes(job.phase)) {
+    const cursor=job.cursor as ReconcileCursor;
+    const size=cursor.refreshBatchSize ?? (job.phase === "sync_absences" ? RESUMABLE_ABSENCE_CHUNK_SIZE : MASTERLIST_CHUNK_SIZE);
+    return size > 1 ? {...cursor,refreshBatchSize:Math.max(1,Math.floor(size/2))} : null;
+  }
   if (!["refresh_final_results", "refresh_calculations", "refresh_penalties"].includes(job.phase)) return null;
-  const state = job.state as ReconcileState;
+  const state = job.state as Partial<ReconcileState> & Partial<StoredReconcileState>;
   const cursor = job.cursor as ReconcileCursor;
   const offset = cursor.refreshOffset;
   const size = cursor.refreshBatchSize ?? MASTERLIST_REFRESH_CHUNK_SIZE;
-  if (offset === undefined || !state.refreshKeys || offset >= state.refreshKeys.length || size <= 1) return null;
+  if (offset === undefined || offset >= (state.refreshKeyCount ?? state.refreshKeys?.length ?? 0) || size <= 1) return null;
   return {...cursor,refreshBatchSize:Math.max(1,Math.floor(size/2))};
 }
 export async function stepMasterlistMaintenance(client: PoolClient, job: MaintenanceJob) {
-  const state = job.state as ReconcileState;
-  return reconcileStep(client,state.summary.schoolYear,job.phase,job.cursor as ReconcileCursor,state,true,new Map(),true);
+  const state = await restoreReconcileCheckpoint(client,job);
+  const cursor = job.cursor as ReconcileCursor;
+  if (!state || state.version !== 3 || !state.summary?.schoolYear || !Array.isArray(state.totals) ||
+      !Array.isArray(state.seen) || !Array.isArray(state.changed) || !Array.isArray(state.matched) ||
+      !Array.isArray(state.unresolvedAliases) || !Array.isArray(state.studentIds) || !Array.isArray(state.mapping) ||
+      !state.aliases || typeof state.aliases !== "object" || !state.sourceProfiles || typeof state.sourceProfiles !== "object" || !cursor || !Number.isInteger(cursor.tableIndex) || cursor.tableIndex < 0 ||
+      [cursor.offset,cursor.refreshOffset,cursor.refreshBatchSize].some(value=>value!==undefined && (!Number.isSafeInteger(value) || value<0)) || cursor.refreshBatchSize===0 ||
+      job.phase.startsWith("dedupe:") || !["normalize_masterlist","remap_overrides","update_students","sync_absences","refresh_final_results","refresh_calculations","refresh_penalties","finalize",...scopedTables.map(table=>`reconcile:${table}`)].includes(job.phase) ||
+      (job.phase.startsWith("reconcile:") && job.phase !== `reconcile:${scopedTables[cursor.tableIndex]}`)) {
+    const planned = await planMasterlistMaintenance(client,job);
+    return {...planned,done:false,processed:0,percent:0,message:"Replanned an outdated reconciliation checkpoint."};
+  }
+  const previous = (job.state as Partial<StoredReconcileState>).externalized ? checkpointEntries(state) : [];
+  const step = await reconcileStep(client,state.summary.schoolYear,job.phase,cursor,state,true,new Map(),true);
+  const stored = await persistReconcileCheckpoint(client,job,previous,step.state,step.done);
+  return {...step,state:stored};
 }
 
 // Called inside the existing upload transaction, after its raw rows are saved.
@@ -780,7 +897,7 @@ export async function reconcileMasterlist(onProgress?: ProgressCallback, isCance
   const { createOrGetJob, runJob } = await import("./maintenance-jobs.service");
   const job = await createOrGetJob("masterlist_reconcile",year.id,null,actor);
   const finished = await runJob(job.id,onProgress,isCancelled);
-  if (finished.status !== "completed") throw bad("Reconciliation paused. Resume the saved job.");
+  if (finished.status !== "completed") throw bad(finished.last_error ?? "Reconciliation paused. Resume the saved job.");
   return finished.result as MasterlistSummary;
 }
 export const deleteMasterlist = (importId: string) => withTransaction(async client => {
@@ -816,12 +933,25 @@ export async function listMasterlist(f:MasterlistFilters) {
   const client=await pool.connect(); try {
     const years=(await client.query<SchoolYearRecord>("SELECT * FROM school_years ORDER BY is_active DESC, starts_at DESC")).rows;
     const schoolYear=years.find(isMasterlistSchoolYear) ?? null;
-    const index=schoolYear ? await loadMasterlist(client,schoolYear.id) : null;
-    const rows=sortRows(filterRows(index?.rows ?? [],f));
-    const latest=schoolYear && index?.rows.length ? (await client.query<StudentMasterlistImportRecord>("SELECT * FROM student_masterlist_imports WHERE school_year_id=$1 ORDER BY created_at DESC,id DESC LIMIT 1",[schoolYear.id])).rows[0] : null;
+    const params: unknown[] = [schoolYear?.id ?? null];
+    const where = ["school_year_id=$1::uuid"];
+    const add = (value: unknown) => { params.push(value); return `$${params.length}`; };
+    if (f.college) where.push(`TRIM(REGEXP_REPLACE(LOWER(REPLACE(COALESCE(college,''),'&',' and ')),'[^a-z0-9]+',' ','g')) IS NOT DISTINCT FROM ${add(normalizeCollegeKey(f.college))}::text`);
+    if (f.yearLevel) where.push(`${getYearLevelKeySql("year_level")} IS NOT DISTINCT FROM ${add(normalizeYearLevelKey(f.yearLevel))}::text`);
+    if (f.program) where.push(`UPPER(REGEXP_REPLACE(REGEXP_REPLACE(REGEXP_REPLACE(TRIM(COALESCE(program,'')),'[-[:space:]]+$','','g'),'[[:space:]]+',' ','g'),'[[:space:]]*-[[:space:]]*','-','g'))=${add(normalizeProgram(f.program))}`);
+    if (f.search?.trim()) {
+      const search = f.search.trim();
+      const literal=add(search); const tokens=add(nameTokens(normalizeNameKey(search)));
+      const key=add(/^TC[-\s–—]*\d/i.test(search) ? normalizeStudentNumberKey(search) : null);
+      where.push(`(STRPOS(LOWER(student_number || ' ' || full_name),LOWER(${literal}::text))>0 OR (CARDINALITY(${tokens}::text[])>0 AND STRING_TO_ARRAY(name_key,' ') @> ${tokens}::text[]) OR student_number_key=${key}::text)`);
+    }
+    const clause=where.join(" AND ");
+    const total=Number((await client.query<{count:string}>(`SELECT COUNT(*) AS count FROM student_masterlist WHERE ${clause}`,params)).rows[0].count);
+    const rows=(await client.query<StudentMasterlistRecord>(`SELECT * FROM student_masterlist WHERE ${clause} ORDER BY college NULLS FIRST,program NULLS FIRST,year_level NULLS FIRST,last_name,given_name,id LIMIT $${params.length+1} OFFSET $${params.length+2}`,[...params,f.limit ?? 50,f.offset ?? 0])).rows;
+    const latest=schoolYear ? (await client.query<StudentMasterlistImportRecord>("SELECT * FROM student_masterlist_imports WHERE school_year_id=$1 ORDER BY created_at DESC,id DESC LIMIT 1",[schoolYear.id])).rows[0] : null;
     const checkpoint=schoolYear ? await getUploadCheckpoint(client,schoolYear.id) : null;
     const pendingUpload=checkpoint ? {id:checkpoint.id,fileName:checkpoint.file_name,rowsValid:checkpoint.rows_valid,phase:checkpoint.phase,processed:checkpoint.processed,totalStudents:checkpoint.total_students,percent:checkpoint.phase==="staged" ? 5 : checkpoint.phase==="refreshing" ? 80 : absenceCheckpoint(checkpoint.processed,checkpoint.total_students).percent} : null;
-    return {rows:rows.slice(f.offset ?? 0,(f.offset ?? 0)+(f.limit ?? 50)),total:rows.length,schoolYear,import:latest,pendingUpload};
+    return {rows,total,schoolYear,import:latest,pendingUpload};
   } finally {client.release();}
 }
 

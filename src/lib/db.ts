@@ -1,22 +1,37 @@
 import "dotenv/config";
 import { Pool, PoolClient, QueryResult, QueryResultRow } from "pg";
 
-const databaseUrlKey = (["PostgreDatabase", "POSTGRE_DATABASE", "DATABASE_URL"] as const)
-  .find((key) => Boolean(process.env[key]?.trim()));
+const databaseUrlKeys = ["PostgreDatabase", "POSTGRE_DATABASE", "DATABASE_URL"] as const;
+const databaseUrlKey = databaseUrlKeys.find(key => {
+  const value = process.env[key]?.trim();
+  if (!value) return false;
+  try {
+    const url = new URL(value);
+    if (!["postgres:", "postgresql:"].includes(url.protocol) || !url.hostname) throw new Error("Invalid URL");
+    return true;
+  } catch { console.error(`Ignoring invalid database URL in ${key}.`); return false; }
+});
 if (process.env.NODE_ENV === "production" && !databaseUrlKey) {
-  throw new Error("Set PostgreDatabase or DATABASE_URL in production; no default credentials are permitted.");
+  console.error("No valid database URL configured; database readiness will fail until configured.");
 }
-const connectionString = databaseUrlKey
-  ? process.env[databaseUrlKey]!.trim()
+const connectionString = databaseUrlKey ? process.env[databaseUrlKey]!.trim()
+  : process.env.NODE_ENV === "production" ? "postgresql://invalid@127.0.0.1:1/invalid"
   : "postgresql://postgres:password@localhost:5432/penalyze";
+
+function numericEnv(key: string, fallback: number, minimum = 0) {
+  const value = Number(process.env[key] ?? fallback);
+  if (Number.isSafeInteger(value) && value >= minimum) return value;
+  console.warn(`Ignoring invalid ${key}.`);
+  return fallback;
+}
 
 // DNS EAI_AGAIN is temporary; retry establishing a connection, never replay a
 // statement after it has been sent on an established connection.
-const configuredDnsRetryAttempts = Number(process.env.DB_DNS_RETRY_ATTEMPTS ?? 3);
+const configuredDnsRetryAttempts = numericEnv("DB_DNS_RETRY_ATTEMPTS", 3);
 const dnsRetryAttempts = Number.isFinite(configuredDnsRetryAttempts)
   ? Math.min(5, Math.max(1, Math.floor(configuredDnsRetryAttempts)))
   : 3;
-const configuredDnsRetryDelayMs = Number(process.env.DB_DNS_RETRY_BASE_DELAY_MS ?? 500);
+const configuredDnsRetryDelayMs = numericEnv("DB_DNS_RETRY_BASE_DELAY_MS", 500);
 const dnsRetryDelayMs = Number.isFinite(configuredDnsRetryDelayMs)
   ? Math.min(10000, Math.max(0, configuredDnsRetryDelayMs))
   : 500;
@@ -31,22 +46,22 @@ const TRANSACTION_RETRY_ERROR_CODES = new Set([
 
 const transactionRetryAttempts = Math.max(
   1,
-  Number(process.env.DB_TRANSACTION_RETRY_ATTEMPTS ?? 3),
+  numericEnv("DB_TRANSACTION_RETRY_ATTEMPTS", 3, 1),
 );
 
 const transactionRetryBaseDelayMs = Math.max(
   0,
-  Number(process.env.DB_TRANSACTION_RETRY_BASE_DELAY_MS ?? 75),
+  numericEnv("DB_TRANSACTION_RETRY_BASE_DELAY_MS", 75),
 );
 
 const transactionLockTimeoutMs = Math.max(
   0,
-  Number(process.env.DB_LOCK_TIMEOUT_MS ?? 5000),
+  numericEnv("DB_LOCK_TIMEOUT_MS", 5000),
 );
 
 const transactionStatementTimeoutMs = Math.max(
   0,
-  Number(process.env.DB_STATEMENT_TIMEOUT_MS ?? 30000),
+  numericEnv("DB_STATEMENT_TIMEOUT_MS", 30000),
 );
 
 // Coolify's internal PostgreSQL service typically has no TLS listener. Use
@@ -84,10 +99,9 @@ function isPrivateDatabaseHost(connectionUrl: string): boolean {
 const defaultSslMode = process.env.NODE_ENV === "production" && !isPrivateDatabaseHost(connectionString)
   ? "verify-full"
   : "disable";
-const sslMode = (process.env.DB_SSL_MODE?.trim() || defaultSslMode).toLowerCase();
-if (sslMode !== "verify-full" && sslMode !== "disable") {
-  throw new Error("DB_SSL_MODE must be verify-full or disable.");
-}
+const configuredSslMode = (process.env.DB_SSL_MODE?.trim() || defaultSslMode).toLowerCase();
+const sslMode = configuredSslMode === "verify-full" || configuredSslMode === "disable" ? configuredSslMode : defaultSslMode;
+if (sslMode !== configuredSslMode) console.warn("Ignoring invalid DB_SSL_MODE.");
 
 // node-postgres gives SSL parameters in a connection URL precedence over the
 // Pool's ssl option. Remove those parameters when SSL is disabled so a stale
@@ -107,10 +121,10 @@ const jobStatementTimeoutMs = 270000;
 const poolOptions = {
   connectionString: poolConnectionString,
   ssl: sslMode === "verify-full" ? { rejectUnauthorized: true } : false as const,
-  statement_timeout: Number(process.env.DB_QUERY_TIMEOUT_MS ?? 30000),
-  max: Number(process.env.DB_POOL_MAX ?? 10),
-  idleTimeoutMillis: Number(process.env.DB_IDLE_TIMEOUT_MS ?? 30000),
-  connectionTimeoutMillis: Number(process.env.DB_CONNECTION_TIMEOUT_MS ?? 10000),
+  statement_timeout: numericEnv("DB_QUERY_TIMEOUT_MS", 30000),
+  max: numericEnv("DB_POOL_MAX", 10, 1),
+  idleTimeoutMillis: numericEnv("DB_IDLE_TIMEOUT_MS", 30000),
+  connectionTimeoutMillis: numericEnv("DB_CONNECTION_TIMEOUT_MS", 10000, 1),
 };
 
 export const pool = new Pool(poolOptions);
