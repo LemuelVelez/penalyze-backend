@@ -189,6 +189,21 @@ export async function applyMasterlistReconciliation(client: PoolClient, schoolYe
 const scopedTables = ["attendance_records", "manual_attendance_records", "attendance_requests", "attendance_final_results", "calculation_results", "penalty_results", "fines"] as const;
 const profileTables = scopedTables.slice(0, 5);
 
+// Canonical rows may be skipped only in non-source tables.
+const skipsCanonicalRows = (table: string) => table !== "attendance_records" && table !== "manual_attendance_records";
+// A row identical to its masterlist profile can only reconcile to itself (no-op).
+function canonicalMasterlistRowSql(table: string, alias: string) {
+  const full = (profileTables as readonly string[]).includes(table);
+  return `EXISTS (SELECT 1 FROM student_masterlist ml
+    WHERE ml.school_year_id = ${alias}.school_year_id
+      AND ml.student_number_key = public.masterlist_student_number_key(${alias}.student_id)
+      AND ml.student_number = ${alias}.student_id
+      AND ml.full_name = ${alias}.name
+      ${full ? `AND ml.program IS NOT DISTINCT FROM ${alias}.program
+      AND ml.college IS NOT DISTINCT FROM ${alias}.college
+      AND ml.year_level IS NOT DISTINCT FROM ${alias}.year_level` : ""})`;
+}
+
 // A global profile must not be inserted, updated or removed if another semester
 // relies on the same identifier, including formatting variants of that identifier.
 function otherTermReferences(studentIdSql: string, schoolYearSql: string) {
@@ -270,7 +285,9 @@ async function planReconciliation(client: PoolClient, schoolYear: SchoolYearReco
   const totals: number[] = [];
   for (const table of scopedTables) {
     const visibility = table === "attendance_records" ? ` AND ${getAttendanceRecordVisibilitySql(table)}` : "";
-    const count = await client.query<{ count: string }>(`SELECT COUNT(*) AS count FROM ${table} WHERE school_year_id=$1${visibility}`, [schoolYear.id]);
+    // Count only rows that need reconciliation in non-source tables.
+    const canonicalFilter = skipsCanonicalRows(table) ? ` AND NOT ${canonicalMasterlistRowSql(table, table)}` : "";
+    const count = await client.query<{ count: string }>(`SELECT COUNT(*) AS count FROM ${table} WHERE school_year_id=$1${visibility}${canonicalFilter}`, [schoolYear.id]);
     totals.push(Number(count.rows[0].count));
   }
   return { summary: initialSummary(schoolYear,index), seen: [], aliases: {}, changed: [], unresolvedAliases: [], sourceProfiles: {}, matched: [], totals, version: 3, mapping: [], studentIds: [] };
@@ -336,8 +353,39 @@ async function reconcileStep(client: PoolClient, schoolYear: SchoolYearRecord, p
     const grandTotal = state.totals.reduce((sum,count)=>sum+count,0);
     const completed = state.totals.slice(0,cursor.tableIndex).reduce((sum,count)=>sum+count,0);
     const updates: ReconcileUpdate = [];
+    // Share identity-based summary accounting between canonical and chunk rows.
+    const countResolution = (key: string, resolution: Resolution) => {
+      if (!seen.has(key)) {
+        seen.add(key);
+        if (resolution.status === "matched_by_id") summary.matchedById++;
+        else if (resolution.status === "matched_by_partial_id") summary.matchedByPartialId++;
+        else if (resolution.status === "matched_by_name") summary.matchedByName++;
+        else if (resolution.status === "id_name_mismatch") summary.idNameMismatches++;
+        else summary.unmatched++;
+      }
+    };
     {
-      const rows: Existing[] = (await client.query<Existing>(`SELECT id,student_id,name,${isSource ? "masterlist_original,masterlist_status," : ""}${full ? "program,college,year_level" : "NULL::text AS program,NULL::text AS college,NULL::text AS year_level"} FROM ${table} WHERE school_year_id=$1${visibility} AND ($2::uuid IS NULL OR id>$2) ORDER BY id LIMIT ${batchSize}`, [schoolYear.id,cursor.id ?? null])).rows;
+      const canonicalFilter = skipsCanonicalRows(table) ? ` AND NOT ${canonicalMasterlistRowSql(table, table)}` : "";
+      // Preserve matched students and summary counters without queuing canonical rows for updates.
+      if (cursor.id === undefined && skipsCanonicalRows(table)) {
+        const canonical = (await client.query<{ student_id: string; name: string }>(
+          `SELECT DISTINCT student_id, name FROM ${table} WHERE school_year_id=$1 AND ${canonicalMasterlistRowSql(table, table)}`,
+          [schoolYear.id])).rows;
+        for (const row of canonical) {
+          const key = `${normalizeStudentNumberKey(row.student_id)}|${normalizeNameKey(row.name)}`;
+          const original: Profile = { studentId: row.student_id, name: row.name };
+          const profileKey = JSON.stringify([original.studentId, original.name, original.reconciledStudentNumber ?? "", original.college, original.program, original.yearLevel]);
+          let resolution = resolutionCache.get(profileKey);
+          if (!resolution) {
+            resolution = resolve(index, original);
+            resolutionCache.set(profileKey, resolution);
+          }
+          if (resolution.master) matched.add(resolution.master.student_number);
+          countResolution(key, resolution);
+        }
+      }
+      // Skip canonical rows in chunk selection only; derived ranking still sees all targets.
+      const rows: Existing[] = (await client.query<Existing>(`SELECT id,student_id,name,${isSource ? "masterlist_original,masterlist_status," : ""}${full ? "program,college,year_level" : "NULL::text AS program,NULL::text AS college,NULL::text AS year_level"} FROM ${table} WHERE school_year_id=$1${visibility}${canonicalFilter} AND ($2::uuid IS NULL OR id>$2) ORDER BY id LIMIT ${batchSize}`, [schoolYear.id,cursor.id ?? null])).rows;
       for (const row of rows) {
         const original = row.masterlist_original ?? { studentId: row.student_id, name: row.name, program: row.program ?? undefined, college: row.college ?? undefined, yearLevel: row.year_level ?? undefined };
         const profileKey = JSON.stringify([original.studentId, original.name, original.reconciledStudentNumber ?? "", original.college, original.program, original.yearLevel]);
@@ -353,7 +401,7 @@ async function reconcileStep(client: PoolClient, schoolYear: SchoolYearRecord, p
         if (resolution.status === "unmatched" && !full && prior?.size === 1) {
           resolution = { status: "matched_by_name", master: byId.get([...prior][0]) };
         }
-        if (!seen.has(key)) { seen.add(key); if (resolution.status === "matched_by_id") summary.matchedById++; else if (resolution.status === "matched_by_partial_id") summary.matchedByPartialId++; else if (resolution.status === "matched_by_name") summary.matchedByName++; else if (resolution.status === "id_name_mismatch") summary.idNameMismatches++; else summary.unmatched++; }
+        countResolution(key, resolution);
         const m = resolution.master;
         if (!m) {
           if (table === "manual_attendance_records" && original.reconciledStudentNumber && row.masterlist_status === "matched_by_id") continue;
