@@ -203,6 +203,23 @@ function canonicalMasterlistRowSql(table: string, alias: string) {
       AND ml.college IS NOT DISTINCT FROM ${alias}.college
       AND ml.year_level IS NOT DISTINCT FROM ${alias}.year_level` : ""})`;
 }
+// Derived result tables (attendance_final_results, calculation_results,
+// penalty_results) are rebuilt from the source tables by the refresh phases.
+// calculation_results also keeps one row per student for EVERY saved
+// calculation scope (calculation_scope_key), so it grows to ~40 rows per
+// student. A derived row whose student_id already equals an exact masterlist
+// student_number is already at its destination and never needs remapping or
+// merging, so only non-canonical IDs are scanned row by row.
+const isDerivedTable = (table: string) => table === "attendance_final_results" || table === "calculation_results" || table === "penalty_results";
+function canonicalDerivedIdSql(alias: string) {
+  return `EXISTS (SELECT 1 FROM student_masterlist ml
+    WHERE ml.school_year_id = ${alias}.school_year_id
+      AND ml.student_number = ${alias}.student_id)`;
+}
+function reconcileRowFilterSql(table: string, alias: string) {
+  if (isDerivedTable(table)) return ` AND NOT ${canonicalDerivedIdSql(alias)}`;
+  return skipsCanonicalRows(table) ? ` AND NOT ${canonicalMasterlistRowSql(table, alias)}` : "";
+}
 
 // A global profile must not be inserted, updated or removed if another semester
 // relies on the same identifier, including formatting variants of that identifier.
@@ -241,7 +258,7 @@ type ReconcileState = {
   sourceProfiles: Record<string, string[]>;
   matched: string[];
   totals: number[];
-  version: 3;
+  version: 4;
   mapping: { old: string; target: string }[];
   studentIds: string[];
   refreshKeys?: string[];
@@ -250,8 +267,8 @@ type ReconcileCursor = { id?: string; tableIndex: number; offset?: number; refre
 // Older approvals omitted masterlist_status. Recover only persisted manual rows
 // that can be tied to an approved request, event and exact masterlist identity.
 // Never recreate deleted rows or override a later officer attendance correction.
-async function repairApprovedAttendanceSources(client: PoolClient, schoolYearId: string, afterId: string | null, limit: number) {
-  const result = await client.query(`
+async function repairApprovedAttendanceSources(client: PoolClient, schoolYearId: string, afterId: string | null, limit: number): Promise<string[]> {
+  const result = await client.query<{ student_id: string }>(`
     WITH batch AS MATERIALIZED (SELECT id FROM manual_attendance_records WHERE school_year_id=$1 AND ($2::uuid IS NULL OR id>$2) ORDER BY id LIMIT $3)
     UPDATE manual_attendance_records mar
     SET student_id = ml.student_number, name = ml.full_name, college = ml.college,
@@ -275,8 +292,9 @@ async function repairApprovedAttendanceSources(client: PoolClient, schoolYearId:
           AND (public.masterlist_student_number_key(ar.student_id) = ml.student_number_key OR (mar.masterlist_original->>'reconciledStudentNumber' IS NOT NULL AND mar.remarks = 'Approved attendance request (' || ar.id::text || ').'))
           AND (mar.remarks = 'Approved attendance request. Evidence: ' || are.evidence_url OR mar.remarks = 'Approved attendance request (' || ar.id::text || ').')
       )
+    RETURNING mar.student_id
   `, [schoolYearId,afterId,limit]);
-  return result.rowCount ?? 0;
+  return result.rows.map(row => row.student_id);
 }
 
 async function planReconciliation(client: PoolClient, schoolYear: SchoolYearRecord, cache: MasterlistCache = new Map()): Promise<ReconcileState> {
@@ -286,11 +304,11 @@ async function planReconciliation(client: PoolClient, schoolYear: SchoolYearReco
   for (const table of scopedTables) {
     const visibility = table === "attendance_records" ? ` AND ${getAttendanceRecordVisibilitySql(table)}` : "";
     // Count only rows that need reconciliation in non-source tables.
-    const canonicalFilter = skipsCanonicalRows(table) ? ` AND NOT ${canonicalMasterlistRowSql(table, table)}` : "";
+    const canonicalFilter = reconcileRowFilterSql(table, table);
     const count = await client.query<{ count: string }>(`SELECT COUNT(*) AS count FROM ${table} WHERE school_year_id=$1${visibility}${canonicalFilter}`, [schoolYear.id]);
     totals.push(Number(count.rows[0].count));
   }
-  return { summary: initialSummary(schoolYear,index), seen: [], aliases: {}, changed: [], unresolvedAliases: [], sourceProfiles: {}, matched: [], totals, version: 3, mapping: [], studentIds: [] };
+  return { summary: initialSummary(schoolYear,index), seen: [], aliases: {}, changed: [], unresolvedAliases: [], sourceProfiles: {}, matched: [], totals, version: 4, mapping: [], studentIds: [] };
 }
 async function absenceStudentIds(client: PoolClient, schoolYearId: string) {
   const rows = (await client.query<{ student_id: string }>(`SELECT student_number AS student_id FROM student_masterlist WHERE school_year_id=$1 UNION SELECT DISTINCT ar.student_id FROM attendance_records ar WHERE school_year_id=$1 AND ${getAttendanceRecordVisibilitySql("ar")} AND ar.masterlist_status IS DISTINCT FROM 'unmatched'`, [schoolYearId])).rows;
@@ -311,7 +329,7 @@ function reconciliationStage(phase: string): MasterlistProgress["stage"] {
   return "finalizing";
 }
 export { reconciliationStage };
-async function reconcileStep(client: PoolClient, schoolYear: SchoolYearRecord, phase: string, cursor: ReconcileCursor, state: ReconcileState, rebuild: boolean, cache: MasterlistCache = new Map(), checkpointRefresh = false) {
+async function reconcileStep(client: PoolClient, schoolYear: SchoolYearRecord, phase: string, cursor: ReconcileCursor, state: ReconcileState, rebuild: boolean, cache: MasterlistCache = new Map(), checkpointRefresh = false, fullAbsenceSync = true) {
   const summary = state.summary;
   const batchSize = cursor.refreshBatchSize ?? MASTERLIST_CHUNK_SIZE;
   const index = await loadMasterlist(client, schoolYear.id, cache);
@@ -343,7 +361,9 @@ async function reconcileStep(client: PoolClient, schoolYear: SchoolYearRecord, p
     const table = scopedTables[cursor.tableIndex];
     if (!table) throw new Error("Invalid reconciliation table checkpoint.");
     if (phase === "reconcile:manual_attendance_records") {
-      summary.recordsUpdated += await repairApprovedAttendanceSources(client, schoolYear.id,cursor.id ?? null,batchSize);
+      const repaired = await repairApprovedAttendanceSources(client, schoolYear.id,cursor.id ?? null,batchSize);
+      summary.recordsUpdated += repaired.length;
+      for (const studentId of repaired) changed.add(studentId);
     }
     const full = profileTables.includes(table);
     const isSource = table === "attendance_records" || table === "manual_attendance_records";
@@ -354,20 +374,34 @@ async function reconcileStep(client: PoolClient, schoolYear: SchoolYearRecord, p
     const completed = state.totals.slice(0,cursor.tableIndex).reduce((sum,count)=>sum+count,0);
     const updates: ReconcileUpdate = [];
     // Share identity-based summary accounting between canonical and chunk rows.
+    // Count each masterlist student once (first status wins) and each unmatched
+    // source identity once. Only the attendance source tables are counted, so
+    // name variants in requests, fines and derived results cannot inflate the
+    // totals beyond the number of masterlist rows.
     const countResolution = (key: string, resolution: Resolution) => {
-      if (!seen.has(key)) {
-        seen.add(key);
-        if (resolution.status === "matched_by_id") summary.matchedById++;
-        else if (resolution.status === "matched_by_partial_id") summary.matchedByPartialId++;
-        else if (resolution.status === "matched_by_name") summary.matchedByName++;
-        else if (resolution.status === "id_name_mismatch") summary.idNameMismatches++;
-        else summary.unmatched++;
-      }
+      if (!isSource) return;
+      const countKey = resolution.master ? `master:${resolution.master.id}` : `unmatched:${key}`;
+      if (seen.has(countKey)) return;
+      seen.add(countKey);
+      if (resolution.status === "matched_by_id") summary.matchedById++;
+      else if (resolution.status === "matched_by_partial_id") summary.matchedByPartialId++;
+      else if (resolution.status === "matched_by_name") summary.matchedByName++;
+      else if (resolution.status === "id_name_mismatch") summary.idNameMismatches++;
+      else summary.unmatched++;
     };
     {
-      const canonicalFilter = skipsCanonicalRows(table) ? ` AND NOT ${canonicalMasterlistRowSql(table, table)}` : "";
-      // Preserve matched students and summary counters without queuing canonical rows for updates.
-      if (cursor.id === undefined && skipsCanonicalRows(table)) {
+      const canonicalFilter = reconcileRowFilterSql(table, table);
+      // Derived rows that already carry an exact masterlist ID only need their
+      // display profile aligned. Do it in one set-based statement per table.
+      if (cursor.id === undefined && isDerived) {
+        const synced = await client.query(`UPDATE ${table} t SET name=ml.full_name${full ? ",year_level=ml.year_level,program=ml.program,college=ml.college" : ""},updated_at=NOW()
+          FROM student_masterlist ml
+          WHERE t.school_year_id=$1 AND ml.school_year_id=t.school_year_id AND ml.student_number=t.student_id
+            AND (t.name${full ? ",t.year_level,t.program,t.college" : ""}) IS DISTINCT FROM (ml.full_name${full ? ",ml.year_level,ml.program,ml.college" : ""})`, [schoolYear.id]);
+        summary.recordsUpdated += synced.rowCount ?? 0;
+      }
+      // Preserve matched students without queuing canonical rows for updates.
+      if (cursor.id === undefined && skipsCanonicalRows(table) && !isDerived) {
         const canonical = (await client.query<{ student_id: string; name: string }>(
           `SELECT DISTINCT student_id, name FROM ${table} WHERE school_year_id=$1 AND ${canonicalMasterlistRowSql(table, table)}`,
           [schoolYear.id])).rows;
@@ -538,7 +572,21 @@ async function reconcileStep(client: PoolClient, schoolYear: SchoolYearRecord, p
     percent=67;message="Cleaning obsolete student profiles.";
   } else {
   summary.studentsUpdated = changed.size;
-    if (rebuild) { state.studentIds = await absenceStudentIds(client,schoolYear.id); nextPhase = "sync_absences"; nextCursor = {tableIndex:0,offset:0}; }
+    if (rebuild) {
+      // A plain "Reconcile now" only re-syncs absences for students whose
+      // identity or attendance source actually changed. Unchanged students keep
+      // their saved absences untouched. The presence rebuild job keeps the
+      // full-roster synchronization.
+      const affected = new Set<string>();
+      for (const studentId of changed) affected.add(normalizeAttendanceStudentKey(studentId));
+      for (const row of state.mapping) if (row.old !== row.target.toLowerCase()) affected.add(normalizeAttendanceStudentKey(row.target));
+      affected.delete("");
+      state.studentIds = fullAbsenceSync ? await absenceStudentIds(client,schoolYear.id) : [...affected].sort();
+      nextCursor = {tableIndex:0,offset:0};
+      if (state.studentIds.length) nextPhase = "sync_absences";
+      else if (!fullAbsenceSync && summary.recordsUpdated === 0) nextPhase = "finalize";
+      else nextPhase = "refresh_final_results";
+    }
     else {done = true; nextPhase = "finalize";}
     percent = 68; message = "Student profiles updated.";
     matched.clear(); changed.clear(); state.mapping=[];
@@ -637,12 +685,12 @@ function checkpointEntries(state: ReconcileState): CheckpointEntry[] {
 }
 async function restoreReconcileCheckpoint(client: PoolClient, job: MaintenanceJob): Promise<ReconcileState | null> {
   const raw = job.state as Partial<ReconcileState> & Partial<StoredReconcileState>;
-  if (!raw || raw.version !== 3 || !raw.summary?.schoolYear || raw.summary.schoolYear.id !== job.school_year_id ||
+  if (!raw || raw.version !== 4 || !raw.summary?.schoolYear || raw.summary.schoolYear.id !== job.school_year_id ||
       !Array.isArray(raw.totals) || raw.totals.length !== scopedTables.length) return null;
   if (!raw.externalized) return raw as ReconcileState;
   const {rows} = await client.query<CheckpointEntry>(`SELECT field,entry_key,value FROM masterlist_reconcile_checkpoint_entries WHERE job_id=$1 ORDER BY field,entry_key`,[job.id]);
   if (rows.length !== raw.entryCount) return null;
-  const state: ReconcileState = {version:3,summary:raw.summary,totals:raw.totals,seen:[],changed:[],unresolvedAliases:[],matched:[],mapping:[],studentIds:[],aliases:{},sourceProfiles:{},...(raw.hasRefreshKeys ? {refreshKeys:[]} : {})};
+  const state: ReconcileState = {version:4,summary:raw.summary,totals:raw.totals,seen:[],changed:[],unresolvedAliases:[],matched:[],mapping:[],studentIds:[],aliases:{},sourceProfiles:{},...(raw.hasRefreshKeys ? {refreshKeys:[]} : {})};
   for (const row of rows) {
     if (row.field === "mapping") {
       const value = row.value as ReconcileState["mapping"][number] | null;
@@ -679,7 +727,7 @@ async function persistReconcileCheckpoint(client: PoolClient, job: MaintenanceJo
       SELECT $1,x.field,x.entry_key,x.value FROM jsonb_to_recordset($2::jsonb) AS x(field text,entry_key text,value jsonb)
       ON CONFLICT(job_id,field,entry_key) DO UPDATE SET value=EXCLUDED.value`,[job.id,JSON.stringify(changed.slice(i,i+MASTERLIST_CHUNK_SIZE))]);
   }
-  return {version:3,summary:state.summary,totals:state.totals,externalized:true,hasRefreshKeys:!done && state.refreshKeys !== undefined,refreshKeyCount:done ? 0 : state.refreshKeys?.length ?? 0,entryCount:entries.length};
+  return {version:4,summary:state.summary,totals:state.totals,externalized:true,hasRefreshKeys:!done && state.refreshKeys !== undefined,refreshKeyCount:done ? 0 : state.refreshKeys?.length ?? 0,entryCount:entries.length};
 }
 export async function planMasterlistMaintenance(client: PoolClient, job: MaintenanceJob) {
   const year = (await client.query<SchoolYearRecord>("SELECT * FROM school_years WHERE id=$1",[job.school_year_id])).rows[0];
@@ -709,7 +757,7 @@ export function smallerMasterlistRefreshCursor(job: MaintenanceJob): ReconcileCu
 export async function stepMasterlistMaintenance(client: PoolClient, job: MaintenanceJob) {
   const state = await restoreReconcileCheckpoint(client,job);
   const cursor = job.cursor as ReconcileCursor;
-  if (!state || state.version !== 3 || !state.summary?.schoolYear || !Array.isArray(state.totals) ||
+  if (!state || state.version !== 4 || !state.summary?.schoolYear || !Array.isArray(state.totals) ||
       !Array.isArray(state.seen) || !Array.isArray(state.changed) || !Array.isArray(state.matched) ||
       !Array.isArray(state.unresolvedAliases) || !Array.isArray(state.studentIds) || !Array.isArray(state.mapping) ||
       !state.aliases || typeof state.aliases !== "object" || !state.sourceProfiles || typeof state.sourceProfiles !== "object" || !cursor || !Number.isInteger(cursor.tableIndex) || cursor.tableIndex < 0 ||
@@ -720,7 +768,7 @@ export async function stepMasterlistMaintenance(client: PoolClient, job: Mainten
     return {...planned,done:false,processed:0,percent:0,message:"Replanned an outdated reconciliation checkpoint."};
   }
   const previous = (job.state as Partial<StoredReconcileState>).externalized ? checkpointEntries(state) : [];
-  const step = await reconcileStep(client,state.summary.schoolYear,job.phase,cursor,state,true,new Map(),true);
+  const step = await reconcileStep(client,state.summary.schoolYear,job.phase,cursor,state,true,new Map(),true,job.kind === "masterlist_presence_rebuild");
   const stored = await persistReconcileCheckpoint(client,job,previous,step.state,step.done);
   return {...step,state:stored};
 }

@@ -65,9 +65,9 @@ export async function listJobs(filters: { kind?: string; schoolYearId?: string; 
 }
 export async function claimJob(id: string) {
   const token = randomUUID();
-  const job = await withJobTransaction(async client => (await client.query<MaintenanceJob>(`WITH available AS (SELECT id FROM maintenance_jobs WHERE id=$1 AND (status IN ('pending','paused','failed') OR (status='running' AND heartbeat_at < clock_timestamp() - INTERVAL '5 minutes')) FOR UPDATE SKIP LOCKED) UPDATE maintenance_jobs j SET phase=CASE WHEN j.kind IN ('masterlist_reconcile','masterlist_presence_rebuild') AND j.phase<>'queued' AND j.state->>'version' IS DISTINCT FROM '3' THEN 'queued' ELSE j.phase END,
-    state=CASE WHEN j.kind IN ('masterlist_reconcile','masterlist_presence_rebuild') AND j.state->>'version' IS DISTINCT FROM '3' THEN '{}'::jsonb ELSE j.state END,
-    cursor=CASE WHEN j.kind IN ('masterlist_reconcile','masterlist_presence_rebuild') AND j.state->>'version' IS DISTINCT FROM '3' THEN '{}'::jsonb ELSE j.cursor END,
+  const job = await withJobTransaction(async client => (await client.query<MaintenanceJob>(`WITH available AS (SELECT id FROM maintenance_jobs WHERE id=$1 AND (status IN ('pending','paused','failed') OR (status='running' AND heartbeat_at < clock_timestamp() - INTERVAL '5 minutes')) FOR UPDATE SKIP LOCKED) UPDATE maintenance_jobs j SET phase=CASE WHEN j.kind IN ('masterlist_reconcile','masterlist_presence_rebuild') AND j.phase<>'queued' AND j.state->>'version' IS DISTINCT FROM '4' THEN 'queued' ELSE j.phase END,
+    state=CASE WHEN j.kind IN ('masterlist_reconcile','masterlist_presence_rebuild') AND j.state->>'version' IS DISTINCT FROM '4' THEN '{}'::jsonb ELSE j.state END,
+    cursor=CASE WHEN j.kind IN ('masterlist_reconcile','masterlist_presence_rebuild') AND j.state->>'version' IS DISTINCT FROM '4' THEN '{}'::jsonb ELSE j.cursor END,
     status='running',runner_token=$2,heartbeat_at=clock_timestamp(),updated_at=clock_timestamp(),started_at=COALESCE(j.started_at,NOW()),attempts=j.attempts+1,last_error=NULL FROM available WHERE j.id=available.id RETURNING j.*`,[id,token])).rows[0]);
   if (!job) throw conflict();
   return normalized(job);
