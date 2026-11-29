@@ -45,6 +45,7 @@ export function attendanceMaintenanceHandler(kind:string):JobHandler {
     const checkpointedRefresh = usesCheckpointedRefresh(kind,input.operation);
     let phase = job.phase, percent=Number(job.percent), message="", done=false;
     const scopeAtStart=state.scopeIndex;
+    let refreshProgress:{processed:number;total:number}|undefined;
     const primary = {client,defer:(scope:MaintenanceRefreshScope)=>state.scopes.push(scope)};
     if (phase === "primary") {
       if (kind === "event_exemptions") {
@@ -159,7 +160,7 @@ export function attendanceMaintenanceHandler(kind:string):JobHandler {
         if(chunk.length){const synced=await syncAbsencesForStudents(client,chunk,schoolYearId,scope.scopeFines,true);if(kind==="attendance_import_save"){const fines=new Map((state.fines??[]).map(fine=>[fine.id,fine]));for(const fine of synced.fines)fines.set(fine.id,fine);state.fines=[...fines.values()];}}
         state.offset+=chunk.length;
         percent=25+25*(ids.length ? state.offset/ids.length : 1);
-        message=finalRefresh && !ids.length ? "No source absence changes to synchronize. Preparing final results." : `Absences synchronized: ${state.offset} / ${ids.length}`;
+        message=finalRefresh && !ids.length ? "No source absence changes to synchronize. Preparing final results." : `Absences synchronized for affected students: ${state.offset} / ${ids.length}`;
         if(state.offset>=ids.length){if(scope.skipRefresh){state.scopeIndex++;state.offset=0;phase=state.scopeIndex<state.scopes.length?"sync_absences":"finalize";}else phase="refresh_final_results";}
       } else if(checkpointedRefresh && schoolYearId && EVENT_REFRESH_PHASES.includes(phase) && state.refreshKeys !== null) {
         const final=phase === "refresh_final_results";
@@ -167,6 +168,12 @@ export function attendanceMaintenanceHandler(kind:string):JobHandler {
         const start=final?50:calculations?65:finalRefresh?65:80;
         const end=final?65:calculations?80:95;
         const label=final?"final attendance results":calculations?"calculations":"penalties";
+        const passes=finalRefresh?2:3;
+        const passIndex=final?0:calculations || finalRefresh?1:2;
+        const reportRefresh=(count:number,offset:number,preparing=false)=>{
+          refreshProgress={processed:passIndex*count+offset,total:passes*count};
+          message=`${preparing?"Preparing results":"Updating results"} for ${count} affected student(s) — step ${passIndex+1} of ${passes} (${label}): ${offset} / ${count}.`;
+        };
         if(state.refreshKeys === undefined) {
           // Existing paused jobs already committed their overrides. Prepare a
           // full key list without reapplying the primary write.
@@ -174,18 +181,23 @@ export function attendanceMaintenanceHandler(kind:string):JobHandler {
             const saved=state.result as Awaited<ReturnType<typeof writeStudentEventAttendancesWithClient>>;
             state.refreshKeys=await planStudentEventRefreshKeys(client,schoolYearId,saved.studentId,saved.changes.filter(change=>change.updated));
             delete state.refreshPlanPending;
-          } else if (kind === "request_group_review" && scope.studentKeysOnly && scope.studentIds?.length) {
+          } else if (["request_group_review","attendance_import_save"].includes(kind) && scope.studentKeysOnly && scope.studentIds?.length) {
+            if(kind === "attendance_import_save") await resolveUnattachedAttendanceEventIdsWithClient(client, schoolYearId);
             state.refreshKeys = await planScopedStudentRefreshKeys(client, schoolYearId, scope.studentIds);
+            if(kind === "attendance_import_save" && state.refreshKeys === null && await isMasterlistDerivedRefreshScope(client,schoolYearId)) {
+              state.refreshKeys=await prepareMasterlistDerivedRefresh(client,schoolYearId,false);
+            }
           } else {
             // A standalone final-results refresh uses the same roster batches
             // as other maintenance jobs, including when resuming an old job.
             // Resolve events only before final results, not during penalties.
-            if(finalRefresh) onProgress?.({stage:final?"refreshing_final_results":"refreshing_penalties",percent:Math.max(percent,start),message:`Preparing ${label} student batches…`});
+            if(finalRefresh) onProgress?.({stage:final?"refreshing_final_results":"refreshing_penalties",percent:Math.max(percent,start),message:`Preparing affected student batches — step ${passIndex+1} of ${passes} (${label})…`});
             state.refreshKeys=await isMasterlistDerivedRefreshScope(client,schoolYearId)
               ? await prepareMasterlistDerivedRefresh(client,schoolYearId,["attendance_import_save","request_group_review"].includes(kind) || (finalRefresh && final)) : null;
           }
           state.refreshOffset=0;
-          message=state.refreshKeys === null ? "Preparing legacy attendance refresh." : `Preparing ${label}: ${state.refreshKeys.length} students.`;
+          if(state.refreshKeys === null) message="Preparing legacy attendance refresh.";
+          else reportRefresh(state.refreshKeys.length,0,true);
           percent=start;
         } else {
           const keys=state.refreshKeys;
@@ -199,7 +211,7 @@ export function attendanceMaintenanceHandler(kind:string):JobHandler {
             else await refreshPenaltyResultsForSchoolYearWithClient(client,schoolYearId,undefined,chunk);
             state.refreshOffset=offset+chunk.length;
             percent=start+(end-start)*state.refreshOffset/Math.max(keys.length,1);
-            message=`Refreshed ${label}: ${state.refreshOffset} / ${keys.length} students.`;
+            reportRefresh(keys.length,state.refreshOffset);
           } else {
             if(final && finalRefresh) {
               // Batch writers return no rows; preserve the existing API response
@@ -213,7 +225,7 @@ export function attendanceMaintenanceHandler(kind:string):JobHandler {
               phase=state.scopeIndex<state.scopes.length?"sync_absences":"finalize";
             }
             state.refreshOffset=0;
-            percent=end;message=`Finished ${label}.`;
+            percent=end;reportRefresh(keys.length,keys.length);
           }
         }
       } else if(phase === "refresh_final_results") {
@@ -238,6 +250,6 @@ export function attendanceMaintenanceHandler(kind:string):JobHandler {
     }
     if(job.phase === "repository_status") return {done,phase,cursor:{repositoryOffset:state.repositoryOffset??0},state,processed:state.repositoryOffset??0,total:input.repositorySources?.length??0,percent,message,result:done?state.result:undefined};
     const refreshCursor=checkpointedRefresh && phase===job.phase ? {refreshBatchSize:(job.cursor as EventRefreshCursor).refreshBatchSize} : {};
-    return {done,phase,cursor:{scopeIndex:state.scopeIndex,offset:state.offset,...refreshCursor},state,processed:state.refreshOffset??state.offset,total:state.refreshKeys?.length??state.scopes[state.scopeIndex]?.studentIds?.length??0,percent,message,result:done?state.result:undefined};
+    return {done,phase,cursor:{scopeIndex:state.scopeIndex,offset:state.offset,...refreshCursor},state,processed:refreshProgress?.processed??state.refreshOffset??state.offset,total:refreshProgress?.total??state.refreshKeys?.length??state.scopes[state.scopeIndex]?.studentIds?.length??0,percent,message,result:done?state.result:undefined};
   }};
 }

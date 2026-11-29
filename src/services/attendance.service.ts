@@ -4363,26 +4363,43 @@ export async function planCommittedImportMaintenance(client:PoolClient,imports:S
   const masterlistCache: MasterlistCache = new Map();
   const scopes:MaintenanceRefreshScope[]=[];
   const schoolYears=new Set<string|null>();
-  const masterlistYears=new Set<string>();
+  const masterlistYears=new Map<string,AttendanceRecord[]>();
   const legacyStudents=new Set<string>();
   for(const imported of imports){
     const record=(await client.query<{school_year_id:string|null}>("SELECT school_year_id FROM attendance_imports WHERE id=$1 AND deleted_at IS NULL",[imported.importId])).rows[0];
     if(!record)throw createValidationError("Saved attendance import no longer exists.",404);
     const schoolYearId=record.school_year_id;
     if(schoolYearId && (await loadMasterlist(client,schoolYearId,masterlistCache)).rows.length){
-      if(!masterlistYears.has(schoolYearId)){
-        masterlistYears.add(schoolYearId);
+      let savedRecords=masterlistYears.get(schoolYearId);
+      if(!savedRecords){
+        savedRecords=[];
+        masterlistYears.set(schoolYearId,savedRecords);
         onProgress?.({ stage: "reconciling_records", percent: 0, message: "Reconciling saved workbooks with the school-year masterlist..." });
         await reconcileMasterlistForAttendanceUpload(client,schoolYearId,masterlistCache,onProgress);
-        const ids=(await client.query<{student_id:string}>(`SELECT student_number AS student_id FROM student_masterlist WHERE school_year_id=$1 UNION SELECT DISTINCT ar.student_id FROM attendance_records ar WHERE school_year_id=$1 AND ${getAttendanceRecordVisibilitySql("ar")} AND ar.masterlist_status IS DISTINCT FROM 'unmatched'`,[schoolYearId])).rows.map(r=>r.student_id);
-        scopes.push({schoolYearId,studentIds:uniqueCleanTextValues(ids),scopeFines:true});
       }
       // The global reconciliation may update the source record snapshots.
       imported.savedRecords = await listRecordsByIds(client, imported.savedRecords.map(row => row.id));
+      for(const saved of imported.savedRecords)savedRecords.push(saved);
     } else if(imported.savedRecords.length){
       const keys=await getAttendanceRecordEventRosterCollegeKeys(client,imported.savedRecords.map(row=>row.id));
       for(const id of await getAttendanceStudentIdsByEventRosterCollegeKeys(client,keys))legacyStudents.add(id);
       schoolYears.add(schoolYearId);
+    }
+  }
+  for(const [schoolYearId,savedRecords] of masterlistYears){
+    const keys=await getAttendanceRecordEventRosterCollegeKeys(client,savedRecords.map(row=>row.id));
+    // The helper retains null college keys as empty strings and excludes
+    // unattached records; neither can safely define a complete event roster.
+    if(savedRecords.length && (!keys.length || keys.some(key=>!key) || savedRecords.some(row=>!row.event_id))){
+      const ids=(await client.query<{student_id:string}>(`SELECT student_number AS student_id FROM student_masterlist WHERE school_year_id=$1 UNION SELECT DISTINCT ar.student_id FROM attendance_records ar WHERE school_year_id=$1 AND ${getAttendanceRecordVisibilitySql("ar")} AND ar.masterlist_status IS DISTINCT FROM 'unmatched'`,[schoolYearId])).rows.map(r=>r.student_id);
+      scopes.push({schoolYearId,studentIds:uniqueCleanTextValues(ids),scopeFines:true});
+    } else {
+      const affected=savedRecords.map(row=>row.student_id);
+      if(keys.length){
+        const ids=(await client.query<{student_number:string}>(`SELECT ml.student_number FROM student_masterlist ml WHERE ml.school_year_id=$1 AND ${getCanonicalCollegeKeySql("ml","ml")} = ANY($2::text[])`,[schoolYearId,keys])).rows;
+        for(const row of ids)affected.push(row.student_number);
+      }
+      scopes.push({schoolYearId,studentIds:uniqueCleanTextValues(affected),scopeFines:true,studentKeysOnly:true});
     }
   }
   if(legacyStudents.size)scopes.unshift({schoolYearId:null,studentIds:[...legacyStudents],skipRefresh:true});
