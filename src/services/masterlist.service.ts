@@ -990,7 +990,7 @@ export const discardMasterlistUpload=(jobId:string)=>withTransaction(async clien
 
 export async function reconcileMasterlist(onProgress?: ProgressCallback, isCancelled?: () => boolean, actor?: string) {
   const year = await withTransaction(activeYear);
-  const { createOrGetJob, runJob } = await import("./maintenance-jobs.service");
+  const { createOrGetJob, runJob } = await import("./maintenance-jobs.service.js");
   const job = await createOrGetJob("masterlist_reconcile",year.id,null,actor);
   const finished = await runJob(job.id,onProgress,isCancelled);
   if (finished.status !== "completed") throw bad(finished.last_error ?? "Reconciliation paused. Resume the saved job.");
