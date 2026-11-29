@@ -59,8 +59,13 @@ export async function getJob(id: string) {
   if (!job) throw bad("Maintenance job not found.",404);
   return normalized(job);
 }
-export async function listJobs(filters: { kind?: string; schoolYearId?: string; open?: boolean } = {}) {
-  const {rows} = await query<MaintenanceJob>(`SELECT *, CASE WHEN status='running' AND heartbeat_at < clock_timestamp() - INTERVAL '5 minutes' THEN 'paused' ELSE status END AS status FROM maintenance_jobs WHERE ($1::text IS NULL OR kind=$1) AND ($2::uuid IS NULL OR school_year_id=$2) AND (NOT $3::boolean OR ${openStatus}) ORDER BY updated_at DESC`,[filters.kind ?? null,filters.schoolYearId ?? null,filters.open ?? false]);
+export async function listJobs(filters: { kind?: string; schoolYearId?: string; open?: boolean; summary?: boolean } = {}) {
+  // Repository Sync only needs checkpoint metadata and workbook names, not
+  // the entire saved workbook contents on every progress poll.
+  const columns=filters.summary ? `id,kind,school_year_id,phase,processed,total,percent,message,last_error,heartbeat_at,
+    jsonb_build_object('operation',input->'operation','repositorySources',input->'repositorySources',
+      'body',jsonb_build_object('files',input->'body'->'files')) AS input,NULL::jsonb AS result` : "*";
+  const {rows} = await query<MaintenanceJob>(`SELECT ${columns}, CASE WHEN status='running' AND heartbeat_at < clock_timestamp() - INTERVAL '5 minutes' THEN 'paused' ELSE status END AS status FROM maintenance_jobs WHERE ($1::text IS NULL OR kind=$1) AND ($2::uuid IS NULL OR school_year_id=$2) AND (NOT $3::boolean OR ${openStatus}) ORDER BY updated_at DESC`,[filters.kind ?? null,filters.schoolYearId ?? null,filters.open ?? false]);
   return rows.map(normalized);
 }
 export async function claimJob(id: string) {
@@ -84,6 +89,7 @@ export async function runJob(id: string, onProgress?: (progress: JobProgress) =>
   const emit = (message: string, phase = job.phase, reviewStage?: string) => onProgress?.({stage:reconciliationStage(phase),percent:Number(job.percent),message,processed:job.processed,total:job.total,...(reviewStage ? {reviewStage} : {})});
   let lockRetries = 0;
   try {
+    if(job.kind === "attendance_import_save") emit(job.message ?? "Resuming from the saved checkpoint.");
     while (!isCancelled()) {
       const previousPhase = job.phase;
       let checkpoint: MaintenanceJob | null | undefined;
@@ -108,7 +114,7 @@ export async function runJob(id: string, onProgress?: (progress: JobProgress) =>
           const step: JobStep = current.phase === "queued"
             ? {...await handler.plan(client,current),done:false,processed:0,percent:0,message:"Maintenance planned."}
             : await handler.step(client,current,onProgress);
-          return (await client.query<MaintenanceJob>(`UPDATE maintenance_jobs SET phase=$3,cursor=$4::jsonb,state=$5::jsonb,processed=$6,total=$7,percent=CASE WHEN $10 THEN 100 ELSE GREATEST(percent,$8) END,message=$9,heartbeat_at=clock_timestamp(),updated_at=clock_timestamp(),status=CASE WHEN $10 THEN 'completed' ELSE 'running' END,completed_at=CASE WHEN $10 THEN NOW() ELSE completed_at END,runner_token=CASE WHEN $10 THEN NULL ELSE runner_token END,result=CASE WHEN $10 THEN $11::jsonb ELSE result END WHERE id=$1 AND runner_token=$2 RETURNING *`,[id,token,step.phase,JSON.stringify(step.cursor),JSON.stringify(step.state),step.processed,step.total,step.percent,step.message,step.done,JSON.stringify(step.result ?? null)])).rows[0];
+          return (await client.query<MaintenanceJob>(`UPDATE maintenance_jobs SET phase=$3,cursor=$4::jsonb,state=$5::jsonb,processed=$6,total=$7,percent=CASE WHEN $10 THEN 100 WHEN kind='attendance_import_save' THEN $8 ELSE GREATEST(percent,$8) END,message=$9,heartbeat_at=clock_timestamp(),updated_at=clock_timestamp(),status=CASE WHEN $10 THEN 'completed' ELSE 'running' END,completed_at=CASE WHEN $10 THEN NOW() ELSE completed_at END,runner_token=CASE WHEN $10 THEN NULL ELSE runner_token END,result=CASE WHEN $10 THEN $11::jsonb ELSE result END WHERE id=$1 AND runner_token=$2 RETURNING *`,[id,token,step.phase,JSON.stringify(step.cursor),JSON.stringify(step.state),step.processed,step.total,step.percent,step.message,step.done,JSON.stringify(step.result ?? null)])).rows[0];
         });
       } catch (error) {
         const code = (error as {code?:string})?.code;
@@ -198,8 +204,8 @@ export async function runJob(id: string, onProgress?: (progress: JobProgress) =>
   }
 }
 export async function cancelJob(id: string) {
-  const job = (await jobPool.query<MaintenanceJob>(`UPDATE maintenance_jobs SET status='cancelled',runner_token=NULL,updated_at=clock_timestamp() WHERE id=$1 AND status IN ('pending','paused','failed') RETURNING *`,[id])).rows[0];
-  if (!job) throw bad("Only pending, paused or failed jobs can be cancelled.",409);
+  const job = (await jobPool.query<MaintenanceJob>(`UPDATE maintenance_jobs SET status='cancelled',runner_token=NULL,updated_at=clock_timestamp() WHERE id=$1 AND status IN ('pending','paused','failed') AND NOT (kind='attendance_import_save' AND phase NOT IN ('queued','primary')) RETURNING *`,[id])).rows[0];
+  if (!job) throw bad("Only pending, paused or failed jobs can be cancelled; committed attendance imports must be resumed.",409);
   return normalized(job);
 }
 export async function recoverMaintenanceJobs() {

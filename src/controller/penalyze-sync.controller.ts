@@ -36,11 +36,14 @@ async function readBoundedResponse(response: globalThis.Response, maxBytes: numb
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
 type SyncAction = "pending" | "uploaded" | "reset";
+export type RepositoryImportSource = { uploadId: string; updatedAt: string };
+
 type RepositoryUpload = {
   id: string;
   originalName: string;
   updatedAt?: string;
   penalyzeStatus: "untracked" | "pending" | "uploaded" | "outdated";
+  penalyzeImportId?: string;
 };
 
 function savedAttendanceFilenameKey(filename: string): string {
@@ -99,6 +102,43 @@ async function getRepositoryUploads(): Promise<RepositoryUpload[]> {
     throw Object.assign(new Error("AttendanceRepository returned invalid upload metadata."), { status: 502 });
   }
   return payload.uploads;
+}
+
+export async function verifyRepositoryImportSources(sources: RepositoryImportSource[], fileNames: string[]) {
+  const uploads = await getRepositoryUploads();
+  for (const [index, source] of sources.entries()) {
+    const workbook = uploads.find(item => item.id === source.uploadId);
+    if (!workbook || !workbook.updatedAt || Date.parse(workbook.updatedAt) !== Date.parse(source.updatedAt) ||
+      savedAttendanceFilenameKey(workbook.originalName) !== savedAttendanceFilenameKey(fileNames[index] ?? "") ||
+      workbook.penalyzeStatus === "uploaded") {
+      throw Object.assign(new Error(`${fileNames[index]}: Workbook changed or is already uploaded. Discard this unsaved job and review its current status.`), {statusCode:409,expose:true});
+    }
+  }
+}
+
+// Verify the source revision before associating an import with a repository file.
+// A status update can be replayed after a lost response or database rollback.
+export async function finishRepositoryImportSource(source: RepositoryImportSource, fileName: string, importId: string, actor: string): Promise<string | null> {
+  const workbook = (await getRepositoryUploads()).find(item => item.id === source.uploadId);
+  if (!workbook || savedAttendanceFilenameKey(workbook.originalName) !== savedAttendanceFilenameKey(fileName)) {
+    return `${fileName}: Repository workbook was removed or renamed; saved attendance was not reimported.`;
+  }
+  if (workbook.penalyzeStatus === "uploaded" && workbook.penalyzeImportId === importId) return null;
+  if (!workbook.updatedAt || Date.parse(workbook.updatedAt) !== Date.parse(source.updatedAt)) {
+    return `${fileName}: Repository workbook changed since review; its status was not updated. Review the new revision separately.`;
+  }
+  if (workbook.penalyzeStatus === "uploaded") {
+    if (!workbook.penalyzeImportId) return null;
+    return `${fileName}: Repository workbook is already linked to a different import; verify its status manually.`;
+  }
+  const response = await repositoryRequest("/uploaded", {
+    method: "POST",
+    body: JSON.stringify({ uploadIds: [source.uploadId], penalyzeImportId: importId, markedBy: actor,
+      note: "Reviewed and imported from Repository sync" }),
+  });
+  const payload = await response.json() as { uploadIds?: string[] };
+  if (!payload.uploadIds?.includes(source.uploadId)) throw new Error("Repository did not confirm the uploaded status. Resume to retry this checkpoint.");
+  return null;
 }
 
 function errorResponse(error: unknown, res: Response, next: NextFunction) {
@@ -221,6 +261,16 @@ export async function restoreRepositoryUploadedStatus(req: AuthenticatedRequest,
     }
     if (imports.rows.length > 1) {
       res.status(409).json({ message: "Multiple saved imports have this filename. Restore the correct one manually using its Penalyze import UUID." });
+      return;
+    }
+
+    // Do not mark a committed import uploaded until its derived results finish.
+    const openImport = await query<{ id: string }>(`SELECT id FROM maintenance_jobs
+      WHERE kind='attendance_import_save' AND status IN ('pending','running','paused','failed')
+      AND EXISTS (SELECT 1 FROM jsonb_array_elements(COALESCE(state->'result'->'files','[]'::jsonb)) f
+        WHERE f->'result'->>'importId'=$1) LIMIT 1`, [imports.rows[0].id]);
+    if (openImport.rows.length) {
+      res.status(409).json({ message: "Attendance synchronization is unfinished. Resume the saved job in Repository Sync first." });
       return;
     }
 

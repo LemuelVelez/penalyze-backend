@@ -5,11 +5,12 @@ import type { PoolClient } from "pg";
 import type { MaintenanceJob } from "../database/model/schema.model";
 import { createEventCollegeExemptions, createEventYearLevelExemptions, deleteEventExemptionsByIds, saveManualAttendanceRecords, writeStudentEventAttendancesWithClient, planStudentEventRefreshKeys, planScopedStudentRefreshKeys, isMasterlistDerivedRefreshScope, prepareMasterlistDerivedRefresh, finishMasterlistDerivedRefresh, readRefreshedAttendanceFinalResultsWithClient, refreshAttendanceFinalResultsWithClient, refreshCalculationResultsWithClient, refreshPenaltyResultsForSchoolYearWithClient, repairCalculationConsistency, acknowledgeCalculationInputChangesWithClient, resolveUnattachedAttendanceEventIdsWithClient, getCalculationStatus, syncAbsencesForStudents, type MaintenanceRefreshScope, type StudentEventAttendanceChange } from "./attendance.service";
 import type { JobHandler } from "./maintenance-jobs.service";
+import { finishRepositoryImportSource, verifyRepositoryImportSources, type RepositoryImportSource } from "../controller/penalyze-sync.controller";
 
 type DerivedOptions = Parameters<typeof refreshCalculationResultsWithClient>[1] & {importId?:string};
 type RepairOptions = Parameters<typeof repairCalculationConsistency>[0];
-type Input = {operation:string;body:Record<string,unknown>;actor?:RepairOptions["actor"]; finalResultId?:string;requestId?:string};
-type State = { fines?:FineRecord[]; scopes:MaintenanceRefreshScope[]; result?:unknown; scopeIndex:number; offset:number; refreshKeys?:string[] | null; refreshOffset?:number; refreshPlanPending?:boolean };
+type Input = {operation:string;body:Record<string,unknown>;actor?:RepairOptions["actor"]; finalResultId?:string;requestId?:string;repositorySources?:RepositoryImportSource[]};
+type State = { fines?:FineRecord[]; scopes:MaintenanceRefreshScope[]; result?:unknown; scopeIndex:number; offset:number; refreshKeys?:string[] | null; refreshOffset?:number; refreshPlanPending?:boolean;repositoryOffset?:number };
 const EVENT_REFRESH_BATCH_SIZE = 50;
 const EVENT_REFRESH_PHASES = ["refresh_final_results", "refresh_calculations", "refresh_penalties"];
 type EventRefreshCursor = { scopeIndex?:number; offset?:number; refreshBatchSize?:number };
@@ -43,6 +44,7 @@ export function attendanceMaintenanceHandler(kind:string):JobHandler {
     const finalRefresh = kind === "derived_refresh" && input.operation === "final";
     const checkpointedRefresh = usesCheckpointedRefresh(kind,input.operation);
     let phase = job.phase, percent=Number(job.percent), message="", done=false;
+    const scopeAtStart=state.scopeIndex;
     const primary = {client,defer:(scope:MaintenanceRefreshScope)=>state.scopes.push(scope)};
     if (phase === "primary") {
       if (kind === "event_exemptions") {
@@ -67,7 +69,11 @@ export function attendanceMaintenanceHandler(kind:string):JobHandler {
             attendance: { ...progress, stage: "saving", percent } });
         };
         onProgress?.({ stage: "reconciling_records", percent: 2, message: "Preparing attendance records for saving..." });
-        if(input.operation === "files")state.result=await savePreparedAttendanceFilesWithClient(client,input.body as unknown as PreparedAttendanceFiles,report,true);
+        if(input.operation === "files") {
+          const prepared=input.body as unknown as PreparedAttendanceFiles;
+          if(input.repositorySources?.length) await verifyRepositoryImportSources(input.repositorySources,prepared.files.map(file=>file.originalname));
+          state.result=await savePreparedAttendanceFilesWithClient(client,prepared,report,true);
+        }
         else {
           const prepared=input.body as unknown as {input:Parameters<typeof saveAttendanceRowsWithClient>[1];preview:Parameters<typeof saveAttendanceRowsWithClient>[2]};
           state.result=await saveAttendanceRowsWithClient(client,{...prepared.input,deferDerivedRefresh:true,onProgress:report},prepared.preview,new Map(),true);
@@ -114,7 +120,35 @@ export function attendanceMaintenanceHandler(kind:string):JobHandler {
       if(kind === "final_result_event_batch" && state.result && typeof state.result === "object") {
         state.result={...state.result,requiresTableRefresh:state.scopes.length>0 && (state.refreshKeys === null || (state.refreshKeys?.length??0)>1)};
       }
-      done=true;percent=100;message="Attendance operation completed.";
+      if(kind === "attendance_import_save" && input.operation === "files" && input.repositorySources?.length) {
+        phase="repository_status";state.repositoryOffset=0;percent=95;
+        message="Attendance results synchronized. Updating repository statuses.";
+      } else {done=true;percent=100;message="Attendance operation completed.";}
+    } else if(phase === "repository_status" && kind === "attendance_import_save") {
+      const sources=input.repositorySources ?? [];
+      const batch=state.result as AttendanceBatchSaveResult;
+      const index=state.repositoryOffset ?? 0;
+      if(sources.length !== batch.files.length) throw validation("Saved repository source mapping is incomplete.");
+      if(index < sources.length) {
+        const saved=batch.files[index];
+        if(saved.status === "saved") {
+          if(!saved.result?.importId) throw validation("Saved attendance import ID is missing.");
+          try {
+            const warning=await finishRepositoryImportSource(sources[index],saved.fileName,saved.result.importId,job.created_by ?? "");
+            if(warning) (batch.syncWarnings ??= []).push(warning);
+          } catch (error) {
+            throw Object.assign(new Error(`${error instanceof Error ? error.message : "Repository status update failed."} Resume to retry the saved status checkpoint.`), {statusCode:503,expose:true,cause:error});
+          }
+        }
+        state.repositoryOffset=index+1;
+      }
+      percent=95+4*(state.repositoryOffset ?? 0)/Math.max(sources.length,1);
+      message=`Repository workbooks checked: ${state.repositoryOffset ?? 0} / ${sources.length}`;
+      if((state.repositoryOffset ?? 0)>=sources.length) {
+        batch.repositorySyncCompleted=true;
+        done=true;percent=100;
+        message=batch.syncWarnings?.length ? "Attendance synchronized; some repository statuses need review." : "Attendance and repository statuses synchronized.";
+      }
     }
     else {
       const scope=state.scopes[state.scopeIndex];
@@ -194,6 +228,15 @@ export function attendanceMaintenanceHandler(kind:string):JobHandler {
         state.scopeIndex++;state.offset=0;delete state.refreshKeys;delete state.refreshOffset;phase=state.scopeIndex<state.scopes.length?"sync_absences":"finalize";percent=95;message="Penalties refreshed.";
       } else throw validation("Invalid maintenance checkpoint.");
     }
+    // Each school-year scope owns its share of the synchronization range.
+    // A later scope must not inherit the previous scope's 95% progress.
+    if(kind === "attendance_import_save" && state.scopes.length &&
+      ["sync_absences", ...EVENT_REFRESH_PHASES].includes(job.phase)) {
+      const local = state.scopeIndex > scopeAtStart ? 95 : percent;
+      percent=25+70*(scopeAtStart+Math.max(0,Math.min(1,(local-25)/70)))/state.scopes.length;
+      if(state.scopes.length>1) message=`School year ${scopeAtStart+1}/${state.scopes.length}: ${message}`;
+    }
+    if(job.phase === "repository_status") return {done,phase,cursor:{repositoryOffset:state.repositoryOffset??0},state,processed:state.repositoryOffset??0,total:input.repositorySources?.length??0,percent,message,result:done?state.result:undefined};
     const refreshCursor=checkpointedRefresh && phase===job.phase ? {refreshBatchSize:(job.cursor as EventRefreshCursor).refreshBatchSize} : {};
     return {done,phase,cursor:{scopeIndex:state.scopeIndex,offset:state.offset,...refreshCursor},state,processed:state.refreshOffset??state.offset,total:state.refreshKeys?.length??state.scopes[state.scopeIndex]?.studentIds?.length??0,percent,message,result:done?state.result:undefined};
   }};

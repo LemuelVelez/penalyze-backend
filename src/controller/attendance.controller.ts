@@ -1,5 +1,6 @@
 import { runSubmittedJob, type JobProgress } from "../services/maintenance-jobs.service";
 import { pool } from "../lib/db";
+import type { RepositoryImportSource } from "./penalyze-sync.controller";
 import { isMasterlistActiveForSchoolYear, masterlistActiveError, MANUAL_ATTENDANCE_MASTERLIST_MESSAGE, ZERO_ATTENDANCE_MASTERLIST_MESSAGE } from "../services/masterlist.service";
 import { NextFunction, Request, Response } from "express";
 import { randomUUID } from "node:crypto";
@@ -1013,6 +1014,21 @@ export async function saveImportWithProgress(
       return;
     }
 
+    let repositorySources: RepositoryImportSource[] | undefined;
+    if (req.body?.repositorySources !== undefined) {
+      try {
+        const sources: unknown = JSON.parse(req.body.repositorySources);
+        if (!files.length || !Array.isArray(sources) || sources.length !== files.length ||
+          sources.some(source => !source || typeof source.uploadId !== "string" ||
+            !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(source.uploadId) ||
+            typeof source.updatedAt !== "string" || !Number.isFinite(Date.parse(source.updatedAt))) ||
+          new Set(sources.map(source => source.uploadId)).size !== sources.length) throw new Error("Invalid sources");
+        repositorySources = sources.map(source => ({ uploadId: source.uploadId, updatedAt: source.updatedAt }));
+      } catch {
+        res.status(400).json({ message: "Provide a valid repository source revision for each workbook." });
+        return;
+      }
+    }
     prepareProgressStream(res, 201);
     // Keep the NDJSON connection open during long whole-year recalculations;
     // blank lines are ignored by the stream parser, so they carry no student data.
@@ -1055,7 +1071,7 @@ export async function saveImportWithProgress(
         isCancelled,
       }));
       const prepared=await prepareAttendanceFilesForSave(files,fileOptions.map(({isCancelled:_cancel,...option})=>option),progress => report({ ...progress, percent: Math.round(progress.percent / 6) }));
-      const result=await runSubmittedJob<Awaited<ReturnType<typeof saveAttendanceFiles>>>("attendance_import_save",null,{operation:"files",body:prepared},getAuthenticatedUserId(req),reportJob,isCancelled);
+      const result=await runSubmittedJob<Awaited<ReturnType<typeof saveAttendanceFiles>>>("attendance_import_save",null,{operation:"files",body:prepared,...(repositorySources ? {repositorySources} : {})},getAuthenticatedUserId(req),reportJob,isCancelled);
 
       writeProgressStreamMessage(res, {
         type: "success",

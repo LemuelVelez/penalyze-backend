@@ -9,7 +9,7 @@ function uuid(value: unknown, optional = false): string | undefined {
   return value;
 }
 export async function list(req: Request,res: Response) {
-  res.json(await listJobs({kind:typeof req.query.kind === "string" ? req.query.kind : undefined,schoolYearId:uuid(req.query.schoolYearId,true),open:req.query.open === "true"}));
+  res.json(await listJobs({kind:typeof req.query.kind === "string" ? req.query.kind : undefined,schoolYearId:uuid(req.query.schoolYearId,true),open:req.query.open === "true",summary:req.query.summary === "true"}));
 }
 export async function get(req: Request,res: Response) { res.json(await getJob(uuid(req.params.id)!)); }
 export async function create(req: AuthenticatedRequest,res: Response) {

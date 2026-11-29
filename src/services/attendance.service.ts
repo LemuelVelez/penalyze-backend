@@ -4552,6 +4552,7 @@ export type AttendanceBatchSaveResult = {
   recordsSaved: number;
   finesCreated: number;
   syncWarnings?: string[];
+  repositorySyncCompleted?: boolean;
 };
 
 function hasUnresolvedAttendanceMergeCandidate(
