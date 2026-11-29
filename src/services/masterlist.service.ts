@@ -1157,8 +1157,19 @@ export async function getFinalAttendance(f:MasterlistFilters, exportAll=false) {
   }, exportAll);
 }
 async function loadUnmatched(client: PoolClient, schoolYearId: string, index: MasterIndex, f: MasterlistFilters) {
-    const unmatched:Array<{student_id:string;name:string;college:string|null;program:string|null;year_level:string|null;reason:string;is_placeholder:boolean;id_owner:{student_number:string;full_name:string}|null;suggestions:Pick<StudentMasterlistRecord,"student_number"|"full_name"|"program"|"year_level"|"college">[]}>=[];
+    const unmatched:Array<{student_id:string;name:string;college:string|null;program:string|null;year_level:string|null;reason:string;is_placeholder:boolean;id_owner:{student_number:string;full_name:string}|null;suggestions:Array<Pick<StudentMasterlistRecord,"student_number"|"full_name"|"program"|"year_level"|"college"> & {score:number;confidence:"high"|"medium"|"low";match_reasons:string[]}>}>=[];
     if(index.rows.length) {
+      // Separate partial-name index for suggestions only; automatic resolution stays unchanged.
+      const partialTokens = new Map<string, Set<StudentMasterlistRecord>>();
+      for (const master of index.rows) {
+        for (const token of nameTokens(normalizeNameKey(`${master.last_name} ${master.given_name}`))) {
+          for (const signature of nameTokenSignatures(token)) {
+            const candidates = partialTokens.get(signature) ?? new Set<StudentMasterlistRecord>();
+            candidates.add(master);
+            partialTokens.set(signature, candidates);
+          }
+        }
+      }
       const source=(await client.query<Existing & { reconciled_student_number: string | null; stored_unmatched: boolean }>(`SELECT DISTINCT ON (LOWER(TRIM(student_id)),name,reconciled_student_number) * FROM (SELECT ar.id,COALESCE(ar.masterlist_original->>'studentId',ar.student_id) AS student_id,COALESCE(ar.masterlist_original->>'name',ar.name) AS name,COALESCE(ar.masterlist_original->>'college',ar.college) AS college,COALESCE(ar.masterlist_original->>'program',ar.program) AS program,COALESCE(ar.masterlist_original->>'yearLevel',ar.year_level) AS year_level,ar.masterlist_original->>'reconciledStudentNumber' AS reconciled_student_number, ar.masterlist_status='unmatched' AS stored_unmatched FROM attendance_records ar WHERE ar.school_year_id=$1 AND ${getAttendanceRecordVisibilitySql("ar")} UNION ALL SELECT id,COALESCE(masterlist_original->>'studentId',student_id),COALESCE(masterlist_original->>'name',name),COALESCE(masterlist_original->>'college',college),COALESCE(masterlist_original->>'program',program),COALESCE(masterlist_original->>'yearLevel',year_level),masterlist_original->>'reconciledStudentNumber',masterlist_status='unmatched' FROM manual_attendance_records WHERE school_year_id=$1 UNION ALL SELECT id,student_id,name,college,program,year_level,NULL::text,false FROM attendance_final_results WHERE school_year_id=$1 AND import_id IS NULL UNION ALL SELECT id,student_id,name,college,program,year_level,NULL::text,false FROM attendance_requests WHERE school_year_id=$1 UNION ALL SELECT id,student_id,name,college,program,year_level,NULL::text,false FROM calculation_results WHERE school_year_id=$1 UNION ALL SELECT id,student_id,name,NULL::text,NULL::text,NULL::text,NULL::text,false FROM penalty_results WHERE school_year_id=$1 UNION ALL SELECT id,student_id,name,NULL::text,NULL::text,NULL::text,NULL::text,false FROM fines WHERE school_year_id=$1) q ORDER BY LOWER(TRIM(student_id)),name,reconciled_student_number,stored_unmatched DESC NULLS LAST,(college IS NOT NULL) DESC,(program IS NOT NULL) DESC`,[schoolYearId])).rows;
       for (const row of source) {
         const resolution = resolve(index, {studentId:row.student_id,name:row.name,college:row.college,program:row.program,yearLevel:row.year_level,reconciledStudentNumber:row.reconciled_student_number ?? undefined});
@@ -1166,10 +1177,48 @@ async function loadUnmatched(client: PoolClient, schoolYearId: string, index: Ma
           const owner = index.ids.get(normalizeStudentNumberKey(row.student_id));
           const college = normalizeCollegeKey(collegeForProgram(row.program) ?? row.college);
           const year = normalizeYearLevelKey(row.year_level);
-          const suggestions = [...new Set(masterlistNameSignatures(row.name).flatMap(signature => index.tokens.get(signature) ?? []))]
-            .map(m => ({m, rank: masterlistNameMatchRank(row.name,m.last_name,m.given_name), similarity: studentIdSimilarity(row.student_id,m.student_number), college: Number(!!college && normalizeCollegeKey(m.college)===college), year: Number(!!year && normalizeYearLevelKey(m.year_level)===year)}))
-            .filter(x => x.rank>0).sort((a,b)=>b.rank-a.rank || b.similarity-a.similarity || b.college-a.college || b.year-a.year).slice(0,5)
-            .map(({m})=>({student_number:m.student_number,full_name:m.full_name,program:m.program,year_level:m.year_level,college:m.college}));
+          const program = normalizeProgram(row.program);
+          const initials = programInitials(row.program);
+          const placeholder = isPlaceholderStudentNumber(row.student_id);
+          const nameKey = normalizeNameKey(row.name);
+          const uploadedTokens = nameTokens(nameKey);
+          const candidates = new Set(masterlistNameSignatures(row.name).flatMap(signature => index.tokens.get(signature) ?? []));
+          for (const token of uploadedTokens) {
+            for (const signature of nameTokenSignatures(token)) {
+              for (const master of partialTokens.get(signature) ?? []) candidates.add(master);
+            }
+          }
+          const suggestions = [...candidates].flatMap(m => {
+            const masterKey = normalizeNameKey(`${m.last_name} ${m.given_name}`);
+            const shared = sharedNameTokenCount(nameKey, masterKey);
+            if (!shared) return [];
+            const rank = masterlistNameMatchRank(row.name, m.last_name, m.given_name);
+            const sameSurname = surnameTokensOverlap(row.name, m.last_name);
+            const sameGivenName = nameTokens(normalizeNameKey(m.given_name)).some(token => uploadedTokens.includes(token));
+            const fuzzy = nameTokens(masterKey).some(token =>
+              !uploadedTokens.includes(token) && uploadedTokens.some(other => nameTokensAgree(other, token)));
+            const sameCollege = !!college && normalizeCollegeKey(m.college) === college;
+            const sameYear = !!year && normalizeYearLevelKey(m.year_level) === year;
+            const sameProgram = (!!program && normalizeProgram(m.program) === program) ||
+              (!!initials && programInitials(m.program) === initials);
+            const similarity = placeholder ? 0 : studentIdSimilarity(row.student_id, m.student_number);
+            const score = rank * 1000 + shared * 30 + Number(sameSurname) * 15 +
+              Number(sameGivenName) * 10 + Number(sameCollege) * 5 + Number(sameProgram) * 5 +
+              Number(sameYear) * 5 + similarity * 3;
+            const confidence: "high" | "medium" | "low" = rank >= 3 ? "high" : rank >= 1 || shared >= 2 ? "medium" : "low";
+            const match_reasons: string[] = [];
+            if (sameSurname) match_reasons.push("Same surname");
+            if (sameGivenName) match_reasons.push("Same given name");
+            if (fuzzy) match_reasons.push("Name differs by one letter");
+            if (sameCollege) match_reasons.push("Same college");
+            if (sameProgram) match_reasons.push("Same program");
+            if (sameYear) match_reasons.push("Same year level");
+            if (similarity) match_reasons.push("Similar student ID");
+            return [{m, score, confidence, match_reasons}];
+          }).sort((a,b) => b.score - a.score || a.m.last_name.localeCompare(b.m.last_name) ||
+            a.m.given_name.localeCompare(b.m.given_name) || a.m.student_number.localeCompare(b.m.student_number))
+            .slice(0,20)
+            .map(({m,score,confidence,match_reasons})=>({student_number:m.student_number,full_name:m.full_name,program:m.program,year_level:m.year_level,college:m.college,score,confidence,match_reasons}));
           unmatched.push({student_id:row.student_id,name:row.name,college:row.college,program:row.program,year_level:row.year_level,reason:resolution.reason ?? "Saved unmatched row; assign the correct student or reconcile again.",is_placeholder:isPlaceholderStudentNumber(row.student_id),id_owner:owner?{student_number:owner.student_number,full_name:owner.full_name}:null,suggestions});
         }
       }
