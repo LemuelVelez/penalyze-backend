@@ -4431,7 +4431,7 @@ async function finalizeCommittedAttendanceImports(
     // Do not misreport a committed file as failed; reuploading would duplicate it.
     for (const imported of imports) imported.createdFines = [];
     try {
-      const { schedulePendingDerivedRefresh } = await import("./maintenance-jobs.service");
+      const { schedulePendingDerivedRefresh } = await import("./maintenance-jobs.service.js");
       const scopes = await query<{ school_year_id: string | null }>(
         "SELECT DISTINCT school_year_id FROM attendance_imports WHERE id = ANY($1::uuid[])",
         [importsWithAttendance.map(imported => imported.importId)],
