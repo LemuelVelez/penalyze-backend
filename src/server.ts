@@ -277,9 +277,19 @@ const publicStudentRecordsRateLimit = limits(
   ["student-records:ip:minute", 60, 60, clientIp],
   ["student-records:ip:day", 3000, 86400, clientIp],
 );
+// Status and lookup are independent read operations. Shared campus networks
+// need a network ceiling as well as a smaller per-student ceiling.
 const publicStudentStatusRateLimit = limits(
-  ["student-status:minute", 30, 60, clientIp],
-  ["student-status:day", 600, 86400, clientIp],
+  ["student-status:ip-student:minute", 12, 60, publicStudentRecordIdentity],
+  ["student-status:ip-student:day", 150, 86400, publicStudentRecordIdentity],
+  ["student-status:ip:minute", 180, 60, clientIp],
+  ["student-status:ip:day", 12000, 86400, clientIp],
+);
+const publicStudentLookupRateLimit = limits(
+  ["student-lookup:ip-student:minute", 12, 60, publicStudentRecordIdentity],
+  ["student-lookup:ip-student:day", 150, 86400, publicStudentRecordIdentity],
+  ["student-lookup:ip:minute", 120, 60, clientIp],
+  ["student-lookup:ip:day", 6000, 86400, clientIp],
 );
 const publicRequestRateLimit = limits(
   ["requests:ip", 5, 3600, clientIp],
@@ -327,7 +337,7 @@ app.delete("/api/school-years/:id", requireAuth, requireAdmin, deleteSchoolYear)
 app.post("/api/attendance/requests", publicRequestRateLimit, createAttendanceRequest);
 app.post("/api/public/student-records", publicStudentRecordsRateLimit, publicStudentRecords);
 app.post("/api/attendance/requests/student-status", publicStudentStatusRateLimit, publicAttendanceStudentRequests);
-app.post("/api/attendance/requests/student-lookup", publicStudentStatusRateLimit, publicAttendanceStudentLookup);
+app.post("/api/attendance/requests/student-lookup", publicStudentLookupRateLimit, publicAttendanceStudentLookup);
 app.get("/api/attendance/requests", requireAuth, requireAdmin, attendanceRequests);
 app.patch("/api/attendance/requests/group-review", requireAuth, requireAdmin, reviewAttendanceRequestGroup);
 app.patch("/api/attendance/requests/group-review/progress", requireAuth, requireAdmin, reviewAttendanceRequestGroupWithProgress);
@@ -363,6 +373,7 @@ app.get("/api/attendance/final-attendance", requireAuth, requireAdmin, masterlis
 app.get("/api/attendance/discrepancies", requireAuth, requireAdmin, discrepancies.list);
 app.post("/api/attendance/discrepancies/resolve", requireAuth, requireAdmin, discrepancies.resolve);
 app.post("/api/attendance/discrepancies/resolve-recommended", requireAuth, requireAdmin, discrepancies.recommended);
+app.post("/api/attendance/discrepancies/resolve-approved", requireAuth, requireAdmin, discrepancies.approvedRecommendations);
 app.post("/api/attendance/discrepancies/review", requireAuth, requireAdmin, discrepancies.review);
 app.delete("/api/attendance/discrepancies/review", requireAuth, requireAdmin, discrepancies.reopen);
 app.post("/api/attendance/discrepancies/scan-files", requireAuth, requireAdmin, rateLimit("attendance:discrepancy-scan", 6, 60, (req) => (req as typeof req & { user?: { sub: string } }).user?.sub || clientIp(req)), attendanceBatchUpload, discrepancies.scanFiles);

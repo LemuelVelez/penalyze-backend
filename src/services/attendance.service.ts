@@ -3747,6 +3747,7 @@ export async function previewAttendanceFiles(
   requestedSchoolYearId?: string,
   reconcilePreview = true,
   masterlistCache: MasterlistCache = new Map(),
+  onFileStep?: (message: string) => void,
 ): Promise<AttendancePreviewResult[]> {
   const selectedColleges = Array.isArray(college) ? college : files.map(() => college);
   const previews = await Promise.all(files.map(async (file, index) => {
@@ -3764,7 +3765,7 @@ export async function previewAttendanceFiles(
         ...buildPreview(file.originalname, file.originalname.split('.').pop() || 'unknown', []),
         previewError: error.message,
       };
-    }
+    } finally { onFileStep?.("Workbook parsed"); }
   }));
   const schoolYearIds = await Promise.all(
     previews.map((preview) => preview.previewError ? Promise.resolve("") : (requestedSchoolYearId ? Promise.resolve(requestedSchoolYearId) : findSchoolYearIdForAttendancePreview(preview))),
@@ -3775,7 +3776,7 @@ export async function previewAttendanceFiles(
     try {
       const cache = masterlistCache;
       for (const [index, preview] of previews.entries()) {
-        if (preview.previewError) continue;
+        if (preview.previewError) { onFileStep?.("Invalid workbook checked"); continue; }
         // Workbook metadata identifies the term; the selected year is a fallback.
         let yearId = schoolYearIds[index] || requestedSchoolYearId;
         if (!yearId) {
@@ -3788,19 +3789,20 @@ export async function previewAttendanceFiles(
           );
           yearId = existing.rows.length === 1 ? existing.rows[0].id : existing.rows.find(year => year.is_active)?.id ?? "";
         }
-        if (!yearId) continue;
+        if (!yearId) { onFileStep?.("Workbook term checked"); continue; }
         const rows: ParsedAttendanceRow[] = [];
         for (const row of preview.rows) rows.push(await reconcileAttendanceRow(client, yearId, row, cache));
         preview.rows = rows;
         preview.rowsValid = preview.rows.filter(row => !row.errors.length).length;
         preview.rowsInvalid = preview.rows.length - preview.rowsValid;
+        onFileStep?.("Workbook identities reconciled");
       }
     } finally { client.release(); }
   }
 
   await Promise.all(
     previews.map(async (preview, index) => {
-      if (preview.previewError) return;
+      if (preview.previewError) { onFileStep?.("Invalid workbook skipped"); return; }
       const existingCandidates = await rankAttendanceEventCandidates({
         metadata: preview.detectedEvent,
         schoolYearId: schoolYearIds[index] || undefined,
@@ -3834,6 +3836,7 @@ export async function previewAttendanceFiles(
       ]
         .sort((left, right) => right.score - left.score)
         .slice(0, 8);
+      onFileStep?.("Workbook event candidates checked");
     }),
   );
 

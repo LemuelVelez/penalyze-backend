@@ -167,10 +167,10 @@ export async function downloadRepositoryUploadBuffer(id:string) {
   if(!UUID.test(id))throw Object.assign(new Error("Invalid upload ID."),{statusCode:400,expose:true});
   return readBoundedResponse(await repositoryRequest(`/uploads/${encodeURIComponent(id)}/download`),MAX_DOWNLOAD_BYTES);
 }
-export async function downloadRepositoryScanFiles(ids:string[]) {
+export async function downloadRepositoryScanFiles(ids:string[], onDownloaded?:()=>void) {
   const uploads=await getRepositoryUploads();
   const files=[];
-  for(const id of ids){const upload=uploads.find(u=>u.id===id);if(!upload||!["untracked","outdated"].includes(upload.penalyzeStatus))throw Object.assign(new Error("Workbook is no longer eligible for review."),{statusCode:409,expose:true});files.push({originalname:upload.originalName,buffer:await downloadRepositoryUploadBuffer(id)});}
+  for(const id of ids){const upload=uploads.find(u=>u.id===id);if(!upload||!["untracked","outdated"].includes(upload.penalyzeStatus))throw Object.assign(new Error("Workbook is no longer eligible for review."),{statusCode:409,expose:true});files.push({originalname:upload.originalName,buffer:await downloadRepositoryUploadBuffer(id)});onDownloaded?.();}
   return files;
 }
 export async function downloadRepositoryUpload(req: AuthenticatedRequest, res: Response, next: NextFunction) {
