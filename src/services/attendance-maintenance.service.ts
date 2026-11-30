@@ -100,7 +100,7 @@ export function attendanceMaintenanceHandler(kind:string):JobHandler {
         if(input.operation === "repair") {state.result=await repairCalculationConsistency({...options,actor:input.actor},primary);done=true;}
         else if(input.operation === "calculations") {
           await resolveUnattachedAttendanceEventIdsWithClient(client,job.school_year_id);
-          const status=await getCalculationStatus(options,client);
+          const status=await getCalculationStatus({...options,includeOutsideSelection:false},client);
           if(!status.pending) throw Object.assign(new Error("Calculation is already up to date. Add or change attendance data before calculating again."),{statusCode:409,expose:true});
           state.result=await refreshCalculationResultsWithClient(client,{...options,resolveUnattachedEvents:false});
           await acknowledgeCalculationInputChangesWithClient(client,options);

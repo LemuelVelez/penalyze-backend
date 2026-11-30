@@ -1448,6 +1448,7 @@ export async function calculationStatus(
     const status = await getCalculationStatus({
       schoolYearId: req.body?.schoolYearId ?? req.body?.school_year_id,
       importIds: parseImportIds(req.body?.importIds ?? req.body?.import_ids),
+      includeOutsideSelection: req.body?.includeOutsideSelection !== false,
       sourceTypes: parseCalculationSourceTypes(
         req.body?.sourceTypes ?? req.body?.source_types,
       ),

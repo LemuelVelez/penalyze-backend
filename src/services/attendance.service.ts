@@ -219,7 +219,7 @@ export type CalculationStatus = {
   latestSourceUpdatedAt: Date | string | null;
   lastCalculatedAt: Date | string | null;
   revision: string;
-  outsideSelection: {
+  outsideSelection?: {
     pending: boolean;
     uncalculatedImports: CalculationPendingImport[];
     changedSourceTypes: CalculationSourceType[];
@@ -9808,7 +9808,9 @@ export async function acknowledgeCalculationInputChangesWithClient(
 }
 
 export async function getCalculationStatus(
-  options: Pick<CalculationResultsFilter, "schoolYearId" | "importIds" | "sourceTypes"> = {},
+  options: Pick<CalculationResultsFilter, "schoolYearId" | "importIds" | "sourceTypes"> & {
+    includeOutsideSelection?: boolean;
+  } = {},
   client?: PoolClient,
 ): Promise<CalculationStatus> {
   const schoolYearId = cleanText(options.schoolYearId) || null;
@@ -10016,32 +10018,44 @@ export async function getCalculationStatus(
   // pending calculations or the matching save-time 409 guard.
   const pending = Boolean(row?.pending);
 
-  const summary = await getCalculationPendingSummary(schoolYearId ?? undefined);
-  const selectedImportIdSet = new Set(importIds);
-  const uncalculatedImportsOutsideSelection = summary.uncalculatedImports.filter(
-    (item) =>
-      !sourceFlags.includeImported ||
-      (importIds.length > 0 && !selectedImportIdSet.has(item.id)),
-  );
-  const changedSourceTypesOutsideSelection = summary.changedSourceTypes.filter(
-    (sourceType) => {
-      if (!sourceTypes.includes(sourceType)) return true;
+  // The page loads the school-year summary independently. Preview/save guards
+  // only need the selected scope, so avoid waiting for unrelated summary SQL.
+  let outsideSelection: CalculationStatus["outsideSelection"];
+  if (options.includeOutsideSelection !== false) {
+    const summary = await getCalculationPendingSummary(schoolYearId ?? undefined);
+    const selectedImportIdSet = new Set(importIds);
+    const uncalculatedImportsOutsideSelection = summary.uncalculatedImports.filter(
+      (item) =>
+        !sourceFlags.includeImported ||
+        (importIds.length > 0 && !selectedImportIdSet.has(item.id)),
+    );
+    const changedSourceTypesOutsideSelection = summary.changedSourceTypes.filter(
+      (sourceType) => {
+        if (!sourceTypes.includes(sourceType)) return true;
 
-      return (
-        sourceType === "imported" &&
-        importIds.length > 0 &&
-        !pending &&
-        uncalculatedImportsOutsideSelection.length > 0
-      );
-    },
-  );
-  const dependencyChangesOutsideSelection = pending
-    ? []
-    : summary.dependencyChanges;
-  const outsideSelectionPending =
-    uncalculatedImportsOutsideSelection.length > 0 ||
-    changedSourceTypesOutsideSelection.length > 0 ||
-    dependencyChangesOutsideSelection.length > 0;
+        return (
+          sourceType === "imported" &&
+          importIds.length > 0 &&
+          !pending &&
+          uncalculatedImportsOutsideSelection.length > 0
+        );
+      },
+    );
+    const dependencyChangesOutsideSelection = pending
+      ? []
+      : summary.dependencyChanges;
+    const outsideSelectionPending =
+      uncalculatedImportsOutsideSelection.length > 0 ||
+      changedSourceTypesOutsideSelection.length > 0 ||
+      dependencyChangesOutsideSelection.length > 0;
+
+    outsideSelection = {
+      pending: outsideSelectionPending,
+      uncalculatedImports: uncalculatedImportsOutsideSelection,
+      changedSourceTypes: changedSourceTypesOutsideSelection,
+      dependencyChanges: dependencyChangesOutsideSelection,
+    };
+  }
 
   const revision = [
     calculationScopeKey,
@@ -10069,12 +10083,7 @@ export async function getCalculationStatus(
     latestSourceUpdatedAt,
     lastCalculatedAt,
     revision,
-    outsideSelection: {
-      pending: outsideSelectionPending,
-      uncalculatedImports: uncalculatedImportsOutsideSelection,
-      changedSourceTypes: changedSourceTypesOutsideSelection,
-      dependencyChanges: dependencyChangesOutsideSelection,
-    },
+    ...(outsideSelection ? { outsideSelection } : {}),
   };
 }
 
@@ -10115,7 +10124,7 @@ export async function previewCalculationResults(
     );
   });
 
-  const status = await getCalculationStatus(options);
+  const status = await getCalculationStatus({ ...options, includeOutsideSelection: false });
 
   if (!status.pending) {
     throw createValidationError(
@@ -10196,7 +10205,7 @@ export async function refreshCalculationResults(
     );
   });
 
-  const status = await getCalculationStatus(options);
+  const status = await getCalculationStatus({ ...options, includeOutsideSelection: false });
 
   if (!status.pending) {
     throw createValidationError(

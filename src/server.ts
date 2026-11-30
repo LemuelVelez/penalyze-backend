@@ -599,7 +599,7 @@ app.use((error: unknown, req: Request, res: Response, next: NextFunction) => {
     message: safeStatus === 400 ? "Invalid request." : safeStatus === 404 ? "Resource not found." : "Request failed.",
     requestId,
   };
-  const isReadRequest = req.method === "GET" || req.method === "HEAD" || req.path === "/api/public/student-records";
+  const isReadRequest = req.method === "GET" || req.method === "HEAD" || req.path === "/api/public/student-records" || req.path === "/api/attendance/calculation-results/status";
   const databaseMessages: Record<string, string> = {
     "57014": isReadRequest
       ? "The database read timed out. Attendance data may still be rebuilding. Try again shortly."
