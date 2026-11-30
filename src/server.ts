@@ -3,7 +3,7 @@ process.on("unhandledRejection", error => console.error("Unhandled rejection:", 
 process.on("uncaughtException", error => console.error("Uncaught exception:", error));
 
 import * as maintenanceJobs from "./controller/maintenance-jobs.controller";
-import { recoverMaintenanceJobs, recoverCommittedRequestReview } from "./services/maintenance-jobs.service";
+import { recoverMaintenanceJobs, recoverCommittedRequestReview, recoverPendingDerivedRefresh } from "./services/maintenance-jobs.service";
 import { recoverApprovedAttendanceRequests } from "./services/attendance-requests.service";
 import * as masterlist from "./controller/masterlist.controller";
 import express, { NextFunction, Request, Response } from "express";
@@ -70,6 +70,7 @@ import {
   removeEventYearLevelExemption as removeAttendanceEventYearLevelExemption,
   removeEventYearLevelExemptionsBulk as removeAttendanceEventYearLevelExemptionsBulk,
   finalResults as attendanceFinalResults,
+  resultsVersion as attendanceResultsVersion,
   imports as attendanceImports,
   importDeleteImpact as attendanceImportDeleteImpact,
   index as attendanceIndex,
@@ -414,6 +415,7 @@ app.patch("/api/attendance/events/:eventId", requireAuth, requireAdmin, updateAt
 app.delete("/api/attendance/events/:eventId", requireAuth, requireAdmin, deleteAttendanceEvent);
 app.get("/api/attendance/dashboard-overview", requireAuth, requireAdmin, attendanceDashboardOverview);
 app.get("/api/attendance/final-results", requireAuth, requireAdmin, attendanceFinalResults);
+app.get("/api/attendance/results-version", requireAuth, attendanceResultsVersion);
 app.patch(
   "/api/attendance/final-results/:id/events/batch/progress",
   requireAuth, requireAdmin, updateStudentEventAttendancesWithProgress,
@@ -646,6 +648,7 @@ app.listen(PORT, () => {
   const sweepApprovedAttendance = async () => {
     try {
       await recoverCommittedRequestReview();
+      await recoverPendingDerivedRefresh();
       await recoverApprovedAttendanceRequests();
     } catch (error) {
       console.error("Approved attendance recovery failed:", error);

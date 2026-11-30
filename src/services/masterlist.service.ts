@@ -3,7 +3,7 @@ import type { PoolClient } from "pg";
 import * as XLSX from "xlsx";
 import type { MasterlistStatus, SchoolYearRecord, StudentMasterlistRecord, StudentMasterlistImportRecord, ParsedAttendanceRow, MaintenanceJob } from "../database/model/schema.model";
 import { pool, withTransaction } from "../lib/db";
-import { getSchoolYearMetadataLabels, validateXlsxContainer, normalizeYearLevelKey, normalizeCollegeKey, getYearLevelKeySql, lockAttendanceAbsenceSync, refreshDerivedAttendanceResultsForSchoolYearsWithClient, refreshAttendanceFinalResultsWithClient, refreshCalculationResultsWithClient, prepareMasterlistDerivedRefresh, finishMasterlistDerivedRefresh, refreshPenaltyResultsForSchoolYearWithClient, listAttendanceFinalResults, listFinalAttendanceEventRoster, syncAbsencesForStudents, attendanceEventRosterScopeCteSql, attendanceEventParticipationCteSql } from "./attendance.service";
+import { getSchoolYearMetadataLabels, validateXlsxContainer, normalizeYearLevelKey, normalizeCollegeKey, getYearLevelKeySql, lockAttendanceAbsenceSync, refreshDerivedAttendanceResultsForSchoolYearsWithClient, refreshAttendanceFinalResultsWithClient, bumpDerivedResultVersionWithClient, processAttendanceChangeWithClient, prepareMasterlistDerivedRefresh, finishMasterlistDerivedRefresh, refreshPenaltyResultsForSchoolYearWithClient, listAttendanceFinalResults, listFinalAttendanceEventRoster, syncAbsencesForStudents, attendanceEventRosterScopeCteSql, attendanceEventParticipationCteSql } from "./attendance.service";
 import { getAttendanceRecordVisibilitySql } from "./attendance-result-visibility";
 import { normalizeAttendanceStudentKey, normalizeStudentNumberKey, normalizeNameKey, normalizeProgram, cleanProgram, collegeForProgram, parseStudentNumberParts, isPlaceholderStudentNumber, nameTokens, nameTokensAgree, nameKeysAgree, sharedNameTokenCount, nameTokenSignatures, repairNameMojibake, surnameTokensOverlap, joinedGivenNamesAgree, masterlistNameMatchRank, masterlistNameSignatures, studentIdSimilarity, programInitials } from "./masterlist-normalize";
 
@@ -186,7 +186,7 @@ export async function applyMasterlistReconciliation(client: PoolClient, schoolYe
   return reconcileAttendanceRow(client, schoolYearId, { ...row, masterlist_original: original }, cache);
 }
 
-const scopedTables = ["attendance_records", "manual_attendance_records", "attendance_requests", "attendance_final_results", "calculation_results", "penalty_results", "fines"] as const;
+const scopedTables = ["attendance_records", "manual_attendance_records", "attendance_requests", "attendance_final_results", "penalty_results", "fines"] as const;
 const profileTables = scopedTables.slice(0, 5);
 
 // Canonical rows may be skipped only in non-source tables.
@@ -203,14 +203,11 @@ function canonicalMasterlistRowSql(table: string, alias: string) {
       AND ml.college IS NOT DISTINCT FROM ${alias}.college
       AND ml.year_level IS NOT DISTINCT FROM ${alias}.year_level` : ""})`;
 }
-// Derived result tables (attendance_final_results, calculation_results,
-// penalty_results) are rebuilt from the source tables by the refresh phases.
-// calculation_results also keeps one row per student for EVERY saved
-// calculation scope (calculation_scope_key), so it grows to ~40 rows per
-// student. A derived row whose student_id already equals an exact masterlist
+// Authoritative result tables are rebuilt from source tables by the refresh phases.
+// A derived row whose student_id already equals an exact masterlist
 // student_number is already at its destination and never needs remapping or
 // merging, so only non-canonical IDs are scanned row by row.
-const isDerivedTable = (table: string) => table === "attendance_final_results" || table === "calculation_results" || table === "penalty_results";
+const isDerivedTable = (table: string) => table === "attendance_final_results" || table === "penalty_results";
 function canonicalDerivedIdSql(alias: string) {
   return `EXISTS (SELECT 1 FROM student_masterlist ml
     WHERE ml.school_year_id = ${alias}.school_year_id
@@ -245,7 +242,7 @@ export async function upsertMasterlistStudent(client: PoolClient, year: string, 
 }
 type Existing = { masterlist_original?: ParsedAttendanceRow["masterlist_original"] | null; masterlist_status?: MasterlistStatus | null; id: string; student_id: string; name: string; program: string | null; college: string | null; year_level: string | null };
 type ReconcileUpdate = Array<{ id: string; student_id: string; name: string; year_level: string | null; program: string | null; college: string | null; masterlist_original?: ParsedAttendanceRow["masterlist_original"]; masterlist_status?: MasterlistStatus }>;
-const derivedTables = ["attendance_final_results", "calculation_results", "penalty_results"] as const;
+const derivedTables = ["attendance_final_results", "penalty_results"] as const;
 function initialSummary(schoolYear: SchoolYearRecord, index: MasterIndex) {
   return { schoolYear, masterlistRows: index.rows.length, matchedById: 0, matchedByPartialId: 0, matchedByName: 0, idNameMismatches: 0, unmatched: 0, studentsUpdated: 0, recordsUpdated: 0, unmappedPrograms: [...new Set(index.rows.filter(r => !r.college).map(r => r.program ?? ""))] };
 }
@@ -330,6 +327,11 @@ function reconciliationStage(phase: string): MasterlistProgress["stage"] {
 }
 export { reconciliationStage };
 async function reconcileStep(client: PoolClient, schoolYear: SchoolYearRecord, phase: string, cursor: ReconcileCursor, state: ReconcileState, rebuild: boolean, cache: MasterlistCache = new Map(), checkpointRefresh = false, fullAbsenceSync = true) {
+  if (phase === "refresh_calculations") {
+    phase = "refresh_penalties";
+    delete state.refreshKeys;
+    cursor = {tableIndex:0};
+  }
   const summary = state.summary;
   const batchSize = cursor.refreshBatchSize ?? MASTERLIST_CHUNK_SIZE;
   const index = await loadMasterlist(client, schoolYear.id, cache);
@@ -460,7 +462,7 @@ async function reconcileStep(client: PoolClient, schoolYear: SchoolYearRecord, p
         updates.push({ id: row.id, student_id: m.student_number, name: resolvedName, year_level: m.year_level, program: m.program, college: m.college, ...(isSource ? { masterlist_original: {...original, reconciledStudentNumber: m.student_number}, masterlist_status: resolution.status } : {}) });
       }
       if (isDerived && updates.length) {
-        const scope = table === "attendance_final_results" ? ", t.import_id" : table === "calculation_results" ? ", t.calculation_scope_key" : "";
+        const scope = table === "attendance_final_results" ? ", t.import_id" : "";
         const data = JSON.stringify(updates);
         // Only rank destinations touched by this checkpoint. A later chunk
         // that maps another alias to the same destination merges it then.
@@ -600,21 +602,22 @@ async function reconcileStep(client: PoolClient, schoolYear: SchoolYearRecord, p
     percent = 68+12*(total ? processed/total : 1); message = `Synced absences: ${processed} / ${total} students`;
     nextCursor = {tableIndex:0,offset:processed,refreshBatchSize:cursor.refreshBatchSize};
     if (processed>=total) {nextPhase = "refresh_final_results";nextCursor={tableIndex:0};state.studentIds=[];}
-  } else if (phase === "refresh_final_results" || phase === "refresh_calculations" || phase === "refresh_penalties") {
+  } else if (phase === "refresh_final_results" || phase === "refresh_penalties") {
     const final = phase === "refresh_final_results";
-    const calculations = phase === "refresh_calculations";
-    const start = final ? 80 : calculations ? 86 : 92;
-    const end = start+6;
-    const following = final ? "refresh_calculations" : calculations ? "refresh_penalties" : "finalize";
-    const label = final ? "final results" : calculations ? "calculations" : "penalties";
-    const completedMessage = final ? "Final attendance results refreshed." : calculations ? "Calculations refreshed." : "Penalties refreshed.";
+    const start = final ? 80 : 89;
+    const end = final ? 89 : 98;
+    const following = final ? "refresh_penalties" : "finalize";
+    const label = final ? "final results" : "penalties";
+    const completedMessage = final ? "Final attendance results refreshed." : "Penalties refreshed.";
     if (!checkpointRefresh) {
       if (final) await refreshAttendanceFinalResultsWithClient(client,{schoolYearId:schoolYear.id});
-      else if (calculations) await refreshCalculationResultsWithClient(client,{schoolYearId:schoolYear.id});
-      else await refreshPenaltyResultsForSchoolYearWithClient(client,schoolYear.id);
+      else {
+        await refreshPenaltyResultsForSchoolYearWithClient(client,schoolYear.id);
+        await bumpDerivedResultVersionWithClient(client,schoolYear.id);
+      }
       nextPhase = following; percent = end; message = completedMessage;
     } else if (!state.refreshKeys) {
-      state.refreshKeys = await prepareMasterlistDerivedRefresh(client,schoolYear.id,final || calculations);
+      state.refreshKeys = await prepareMasterlistDerivedRefresh(client,schoolYear.id,final);
       nextCursor = {tableIndex:0,refreshOffset:0};
       processed = 0; total = state.refreshKeys.length; percent = start;
       message = `Preparing ${label}: ${total} student keys`;
@@ -626,14 +629,14 @@ async function reconcileStep(client: PoolClient, schoolYear: SchoolYearRecord, p
         const chunk = state.refreshKeys.slice(offset,offset+batchSize);
         const options = {schoolYearId:schoolYear.id,masterlistStudentKeys:chunk,resolveUnattachedEvents:false};
         if (final) await refreshAttendanceFinalResultsWithClient(client,options);
-        else if (calculations) await refreshCalculationResultsWithClient(client,options);
         else await refreshPenaltyResultsForSchoolYearWithClient(client,schoolYear.id,undefined,chunk);
         processed = offset+chunk.length;
         nextCursor = {tableIndex:0,refreshOffset:processed,refreshBatchSize:batchSize};
         percent = start+(end-start)*processed/Math.max(1,total);
         message = `Refreshed ${label}: ${processed} / ${total} student keys`;
       } else {
-        if (final || calculations) await finishMasterlistDerivedRefresh(client,schoolYear.id,final ? "attendance_final_results" : "calculation_results");
+        if (final) await finishMasterlistDerivedRefresh(client,schoolYear.id,"attendance_final_results");
+        else await bumpDerivedResultVersionWithClient(client,schoolYear.id);
         // Refresh the key list for the next phase; never reuse an absence offset.
         delete state.refreshKeys;
         nextCursor = {tableIndex:0};
@@ -757,7 +760,7 @@ export function smallerMasterlistRefreshCursor(job: MaintenanceJob): ReconcileCu
 export async function stepMasterlistMaintenance(client: PoolClient, job: MaintenanceJob) {
   const state = await restoreReconcileCheckpoint(client,job);
   const cursor = job.cursor as ReconcileCursor;
-  if (!state || state.version !== 4 || !state.summary?.schoolYear || !Array.isArray(state.totals) ||
+  if (!state || state.version !== 4 || !state.summary?.schoolYear || !Array.isArray(state.totals) || state.totals.length !== scopedTables.length ||
       !Array.isArray(state.seen) || !Array.isArray(state.changed) || !Array.isArray(state.matched) ||
       !Array.isArray(state.unresolvedAliases) || !Array.isArray(state.studentIds) || !Array.isArray(state.mapping) ||
       !state.aliases || typeof state.aliases !== "object" || !state.sourceProfiles || typeof state.sourceProfiles !== "object" || !cursor || !Number.isInteger(cursor.tableIndex) || cursor.tableIndex < 0 ||
@@ -956,8 +959,8 @@ export async function resumeMasterlistUpload(jobId:string,onProgress?:ProgressCa
       const saved=(await client.query<{summary:MasterlistSummary|null}>("SELECT summary FROM student_masterlist_upload_jobs WHERE id=$1",[job.id])).rows[0];
       if (!saved.summary || !job.import_id) throw new Error("Invalid saved masterlist reconciliation checkpoint.");
       await refreshDerivedAttendanceResultsForSchoolYearsWithClient(client,[year.id],progress=>{
-        const stages=["refreshing_final_results","refreshing_calculations","refreshing_penalties"] as const;
-        const messages=["Refreshing final attendance results…","Refreshing calculations…","Refreshing penalties…"];
+        const stages=["refreshing_final_results","refreshing_penalties"] as const;
+        const messages=["Refreshing final attendance results…","Refreshing penalties…"];
         const index=stages.indexOf(progress.stage);
         emit({stage:progress.stage,percent:80+6*index,message:messages[index]});
       });
@@ -1170,7 +1173,7 @@ async function loadUnmatched(client: PoolClient, schoolYearId: string, index: Ma
           }
         }
       }
-      const source=(await client.query<Existing & { reconciled_student_number: string | null; stored_unmatched: boolean }>(`SELECT DISTINCT ON (LOWER(TRIM(student_id)),name,reconciled_student_number) * FROM (SELECT ar.id,COALESCE(ar.masterlist_original->>'studentId',ar.student_id) AS student_id,COALESCE(ar.masterlist_original->>'name',ar.name) AS name,COALESCE(ar.masterlist_original->>'college',ar.college) AS college,COALESCE(ar.masterlist_original->>'program',ar.program) AS program,COALESCE(ar.masterlist_original->>'yearLevel',ar.year_level) AS year_level,ar.masterlist_original->>'reconciledStudentNumber' AS reconciled_student_number, ar.masterlist_status='unmatched' AS stored_unmatched FROM attendance_records ar WHERE ar.school_year_id=$1 AND ${getAttendanceRecordVisibilitySql("ar")} UNION ALL SELECT id,COALESCE(masterlist_original->>'studentId',student_id),COALESCE(masterlist_original->>'name',name),COALESCE(masterlist_original->>'college',college),COALESCE(masterlist_original->>'program',program),COALESCE(masterlist_original->>'yearLevel',year_level),masterlist_original->>'reconciledStudentNumber',masterlist_status='unmatched' FROM manual_attendance_records WHERE school_year_id=$1 UNION ALL SELECT id,student_id,name,college,program,year_level,NULL::text,false FROM attendance_final_results WHERE school_year_id=$1 AND import_id IS NULL UNION ALL SELECT id,student_id,name,college,program,year_level,NULL::text,false FROM attendance_requests WHERE school_year_id=$1 UNION ALL SELECT id,student_id,name,college,program,year_level,NULL::text,false FROM calculation_results WHERE school_year_id=$1 UNION ALL SELECT id,student_id,name,NULL::text,NULL::text,NULL::text,NULL::text,false FROM penalty_results WHERE school_year_id=$1 UNION ALL SELECT id,student_id,name,NULL::text,NULL::text,NULL::text,NULL::text,false FROM fines WHERE school_year_id=$1) q ORDER BY LOWER(TRIM(student_id)),name,reconciled_student_number,stored_unmatched DESC NULLS LAST,(college IS NOT NULL) DESC,(program IS NOT NULL) DESC`,[schoolYearId])).rows;
+      const source=(await client.query<Existing & { reconciled_student_number: string | null; stored_unmatched: boolean }>(`SELECT DISTINCT ON (LOWER(TRIM(student_id)),name,reconciled_student_number) * FROM (SELECT ar.id,COALESCE(ar.masterlist_original->>'studentId',ar.student_id) AS student_id,COALESCE(ar.masterlist_original->>'name',ar.name) AS name,COALESCE(ar.masterlist_original->>'college',ar.college) AS college,COALESCE(ar.masterlist_original->>'program',ar.program) AS program,COALESCE(ar.masterlist_original->>'yearLevel',ar.year_level) AS year_level,ar.masterlist_original->>'reconciledStudentNumber' AS reconciled_student_number, ar.masterlist_status='unmatched' AS stored_unmatched FROM attendance_records ar WHERE ar.school_year_id=$1 AND ${getAttendanceRecordVisibilitySql("ar")} UNION ALL SELECT id,COALESCE(masterlist_original->>'studentId',student_id),COALESCE(masterlist_original->>'name',name),COALESCE(masterlist_original->>'college',college),COALESCE(masterlist_original->>'program',program),COALESCE(masterlist_original->>'yearLevel',year_level),masterlist_original->>'reconciledStudentNumber',masterlist_status='unmatched' FROM manual_attendance_records WHERE school_year_id=$1 UNION ALL SELECT id,student_id,name,college,program,year_level,NULL::text,false FROM attendance_final_results WHERE school_year_id=$1 AND import_id IS NULL UNION ALL SELECT id,student_id,name,college,program,year_level,NULL::text,false FROM attendance_requests WHERE school_year_id=$1 UNION ALL SELECT id,student_id,name,NULL::text,NULL::text,NULL::text,NULL::text,false FROM penalty_results WHERE school_year_id=$1 UNION ALL SELECT id,student_id,name,NULL::text,NULL::text,NULL::text,NULL::text,false FROM fines WHERE school_year_id=$1) q ORDER BY LOWER(TRIM(student_id)),name,reconciled_student_number,stored_unmatched DESC NULLS LAST,(college IS NOT NULL) DESC,(program IS NOT NULL) DESC`,[schoolYearId])).rows;
       for (const row of source) {
         const resolution = resolve(index, {studentId:row.student_id,name:row.name,college:row.college,program:row.program,yearLevel:row.year_level,reconciledStudentNumber:row.reconciled_student_number ?? undefined});
         if (row.stored_unmatched || resolution.status === "unmatched") {
@@ -1295,7 +1298,7 @@ export async function reassignStudentAttendance(input: {schoolYearId:string; ori
     const requests = await sameNameIds("attendance_requests",[normalizeStudentNumberKey(originalStudentId)]);
     await client.query("UPDATE attendance_requests SET student_id=$2,name=$3,year_level=$4,program=$5,college=$6,updated_at=NOW() WHERE id=ANY($1::uuid[])",[requests,master.student_number,master.full_name,master.year_level,master.program,master.college]);
     let derivedDeleted = 0;
-    for (const table of ["attendance_final_results","calculation_results"]) {
+    for (const table of ["attendance_final_results"]) {
       const ids = await sameNameIds(table,oldKeys);
       const deleted = await client.query(`DELETE FROM ${table} WHERE id=ANY($1::uuid[])`,[ids]);
       derivedDeleted += deleted.rowCount ?? 0;
@@ -1313,11 +1316,8 @@ export async function reassignStudentAttendance(input: {schoolYearId:string; ori
     await client.query(`INSERT INTO students(student_id,name,year_level,program,college) SELECT $1,$2,$3,$4,$5 WHERE NOT EXISTS (${otherTermReferences("$1::text", "$6::uuid")}) ON CONFLICT ((LOWER(TRIM(student_id)))) DO UPDATE SET name=EXCLUDED.name,year_level=EXCLUDED.year_level,program=EXCLUDED.program,college=EXCLUDED.college,updated_at=NOW()`,[master.student_number,master.full_name,master.year_level,master.program,master.college,schoolYearId]);
     await client.query(`DELETE FROM students s WHERE public.masterlist_student_number_key(s.student_id)=ANY($2::text[]) AND NOT EXISTS (SELECT 1 FROM student_masterlist m WHERE m.school_year_id=$1 AND m.student_number_key=public.masterlist_student_number_key(s.student_id)) AND NOT EXISTS (${scopedTables.map(t=>`SELECT 1 FROM ${t} WHERE public.masterlist_student_number_key(student_id)=public.masterlist_student_number_key(s.student_id)`).join(" UNION ALL ")} UNION ALL SELECT 1 FROM attendance_student_event_overrides WHERE public.masterlist_student_number_key(student_key)=public.masterlist_student_number_key(s.student_id))`,[schoolYearId,oldKeys]);
     await client.query("SELECT set_config('penalyze.masterlist_school_year','',true)");
-    const keys = [...new Set([master.student_number,...previousKeys].map(normalizeStudentNumberKey))].filter(k=>/^TC-\d{2}-[A-Z]-\d{5}$/.test(k) && !isPlaceholderStudentNumber(k));
     await syncAbsencesForStudents(client,[master.student_number,...previousKeys].filter(id=>!isPlaceholderStudentNumber(id)),schoolYearId,true,true);
-    await refreshAttendanceFinalResultsWithClient(client,{schoolYearId,masterlistStudentKeys:keys,resolveUnattachedEvents:false});
-    await refreshCalculationResultsWithClient(client,{schoolYearId,masterlistStudentKeys:keys,resolveUnattachedEvents:false});
-    await refreshPenaltyResultsForSchoolYearWithClient(client,schoolYearId,undefined,keys);
+    await processAttendanceChangeWithClient(client,{schoolYearIds:[schoolYearId],reason:"masterlist_reassignment"});
     return {studentNumber:master.student_number,name:master.full_name,recordsUpdated};
   });
 }

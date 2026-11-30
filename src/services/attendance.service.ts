@@ -2881,41 +2881,55 @@ function uniqueCleanTextValues(values: Array<string | null | undefined>) {
 }
 
 export type DerivedAttendanceRefreshProgress = {
-  stage: "refreshing_final_results" | "refreshing_calculations" | "refreshing_penalties";
+  stage: "refreshing_final_results" | "refreshing_penalties";
   schoolYearId?: string;
   scopeIndex: number;
   scopeTotal: number;
 };
+
+export async function bumpDerivedResultVersionWithClient(client: PoolClient, schoolYearId?: string | null, clearRefresh = true) {
+  await client.query(`
+    INSERT INTO derived_result_state (school_year_id, version, refreshed_at)
+    SELECT id, 1, NOW() FROM school_years WHERE ($1::uuid IS NULL OR id = $1::uuid)
+    ON CONFLICT (school_year_id) DO UPDATE SET
+      version = derived_result_state.version + 1, refreshed_at = NOW(),
+      needs_refresh = CASE WHEN $2::boolean THEN FALSE ELSE derived_result_state.needs_refresh END,
+      last_error = CASE WHEN $2::boolean THEN NULL ELSE derived_result_state.last_error END
+  `, [schoolYearId ?? null, clearRefresh]);
+}
+
+export async function processAttendanceChangeWithClient(
+  client: PoolClient,
+  input: { schoolYearIds: Array<string | null | undefined>; studentIds?: string[]; reason: string },
+  onProgress?: (progress: DerivedAttendanceRefreshProgress) => void,
+): Promise<void> {
+  // A null scope historically means all years (including unassigned legacy rows).
+  const scopes: Array<string | undefined> = input.schoolYearIds.some(id => !cleanText(id))
+    ? [undefined] : uniqueCleanTextValues(input.schoolYearIds);
+  for (let scopeIndex = 0; scopeIndex < scopes.length; scopeIndex += 1) {
+    const schoolYearId = scopes[scopeIndex];
+    const progressBase = { schoolYearId, scopeIndex: scopeIndex + 1, scopeTotal: scopes.length };
+    await resolveUnattachedAttendanceEventIdsWithClient(client, schoolYearId ?? null);
+    const keys = schoolYearId && input.studentIds?.length
+      ? await planScopedStudentRefreshKeys(client, schoolYearId, input.studentIds) : null;
+    onProgress?.({ ...progressBase, stage: "refreshing_final_results" });
+    await refreshAttendanceFinalResultsWithClient(client, {
+      schoolYearId, resolveUnattachedEvents: false,
+      ...(keys ? { masterlistStudentKeys: keys, logConsistencyViolation: false } : {}),
+    });
+    if (keys && schoolYearId) await finishMasterlistDerivedRefresh(client, schoolYearId, "attendance_final_results");
+    onProgress?.({ ...progressBase, stage: "refreshing_penalties" });
+    await refreshPenaltyResultsForSchoolYearWithClient(client, schoolYearId, undefined, keys ?? undefined);
+    await bumpDerivedResultVersionWithClient(client, schoolYearId);
+  }
+}
 
 export async function refreshDerivedAttendanceResultsForSchoolYearsWithClient(
   client: PoolClient,
   schoolYearIds: Array<string | null | undefined>,
   onProgress?: (progress: DerivedAttendanceRefreshProgress) => void,
 ) {
-  const hasUnscopedSchoolYear = schoolYearIds.some(
-    (schoolYearId) => !cleanText(schoolYearId),
-  );
-  const scopes: Array<string | undefined> = hasUnscopedSchoolYear
-    ? [undefined]
-    : uniqueCleanTextValues(schoolYearIds).map((schoolYearId) => schoolYearId);
-
-  for (let scopeIndex = 0; scopeIndex < scopes.length; scopeIndex += 1) {
-    const schoolYearId = scopes[scopeIndex];
-    const progressBase = {
-      schoolYearId,
-      scopeIndex: scopeIndex + 1,
-      scopeTotal: scopes.length,
-    };
-
-    onProgress?.({ ...progressBase, stage: "refreshing_final_results" });
-    await refreshAttendanceFinalResultsWithClient(client, { schoolYearId });
-
-    onProgress?.({ ...progressBase, stage: "refreshing_calculations" });
-    await refreshCalculationResultsWithClient(client, { schoolYearId });
-
-    onProgress?.({ ...progressBase, stage: "refreshing_penalties" });
-    await refreshPenaltyResultsForSchoolYearWithClient(client, schoolYearId);
-  }
+  return processAttendanceChangeWithClient(client, { schoolYearIds, reason: "school_year_change" }, onProgress);
 }
 
 export async function refreshDerivedAttendanceResultsForStudentsWithClient(
@@ -2924,46 +2938,7 @@ export async function refreshDerivedAttendanceResultsForStudentsWithClient(
   studentIds: string[],
   onProgress?: (progress: DerivedAttendanceRefreshProgress) => void,
 ) {
-  const hasUnscopedSchoolYear = schoolYearIds.some(
-    (schoolYearId) => !cleanText(schoolYearId),
-  );
-  const scopes: Array<string | undefined> = hasUnscopedSchoolYear
-    ? [undefined]
-    : uniqueCleanTextValues(schoolYearIds).map((schoolYearId) => schoolYearId);
-
-  for (let scopeIndex = 0; scopeIndex < scopes.length; scopeIndex += 1) {
-    const schoolYearId = scopes[scopeIndex];
-    const progressBase = {
-      schoolYearId,
-      scopeIndex: scopeIndex + 1,
-      scopeTotal: scopes.length,
-    };
-    const keys = schoolYearId
-      ? await planScopedStudentRefreshKeys(client, schoolYearId, studentIds)
-      : null;
-
-    if (!schoolYearId || keys === null) {
-      await refreshDerivedAttendanceResultsForSchoolYearsWithClient(
-        client,
-        [schoolYearId],
-        (progress) => onProgress?.({ ...progress, ...progressBase }),
-      );
-      continue;
-    }
-
-    const opts = { schoolYearId, masterlistStudentKeys: keys, resolveUnattachedEvents: false, logConsistencyViolation: false };
-
-    onProgress?.({ ...progressBase, stage: "refreshing_final_results" });
-    await refreshAttendanceFinalResultsWithClient(client, opts);
-    await finishMasterlistDerivedRefresh(client, schoolYearId, "attendance_final_results");
-
-    onProgress?.({ ...progressBase, stage: "refreshing_calculations" });
-    await refreshCalculationResultsWithClient(client, opts);
-    await finishMasterlistDerivedRefresh(client, schoolYearId, "calculation_results");
-
-    onProgress?.({ ...progressBase, stage: "refreshing_penalties" });
-    await refreshPenaltyResultsForSchoolYearWithClient(client, schoolYearId, undefined, keys);
-  }
+  return processAttendanceChangeWithClient(client, { schoolYearIds, studentIds, reason: "student_change" }, onProgress);
 }
 
 function uniqueAttendanceEventRosterCollegeKeys(
@@ -3523,14 +3498,6 @@ async function deleteAttendanceImportRecords(
     `
       DELETE FROM attendance_final_results
       WHERE import_id = ANY($1::uuid[])
-    `,
-    [uniqueImportIds],
-  );
-
-  await client.query(
-    `
-      DELETE FROM calculation_results
-      WHERE import_ids && $1::uuid[]
     `,
     [uniqueImportIds],
   );
@@ -4296,9 +4263,7 @@ export async function saveAttendanceRowsWithClient(
   if (hasMasterlist && schoolYearId && (!input.deferDerivedRefresh || (fullyExempt && !maintenance))) {
     await refreshDerivedAttendanceResultsForSchoolYearsWithClient(client, [schoolYearId]);
   } else if (!input.deferDerivedRefresh && !fullyExempt) {
-    await refreshAttendanceFinalResultsWithClient(client, { schoolYearId, importId });
-    await refreshCalculationResultsWithClient(client, { schoolYearId });
-    await refreshPenaltyResultsForSchoolYearWithClient(client, schoolYearId);
+    await processAttendanceChangeWithClient(client, { schoolYearIds: [schoolYearId], reason: "attendance_import" });
   }
 
   const normalizedStudentIds = Array.from(
@@ -4481,11 +4446,7 @@ async function finalizeCommittedAttendanceImports(
       for (const schoolYearId of schoolYears) {
         const scope = schoolYearId ?? undefined;
         await reportSync(95, "Rebuilding final attendance results for the affected school year...");
-        await refreshAttendanceFinalResultsWithClient(client, { schoolYearId: scope });
-        await reportSync(96, "Updating attendance calculations...");
-        await refreshCalculationResultsWithClient(client, { schoolYearId: scope });
-        await reportSync(97, "Updating penalty and fine results...");
-        await refreshPenaltyResultsForSchoolYearWithClient(client, scope);
+        await processAttendanceChangeWithClient(client, { schoolYearIds: [scope], reason: "committed_import" });
       }
 
       await reportSync(98, "Verifying saved attendance and calculation results...");
@@ -4508,7 +4469,18 @@ async function finalizeCommittedAttendanceImports(
     console.error("Attendance rows committed, but derived attendance refresh failed:", error);
     // Do not misreport a committed file as failed; reuploading would duplicate it.
     for (const imported of imports) imported.createdFines = [];
-    return ["Attendance files were saved, but final results and fines could not be refreshed. Use Refresh Final Results or contact an administrator. Do not upload the same files again."];
+    try {
+      const { schedulePendingDerivedRefresh } = await import("./maintenance-jobs.service");
+      const scopes = await query<{ school_year_id: string | null }>(
+        "SELECT DISTINCT school_year_id FROM attendance_imports WHERE id = ANY($1::uuid[])",
+        [importsWithAttendance.map(imported => imported.importId)],
+      );
+      await schedulePendingDerivedRefresh(scopes.rows.map(row => row.school_year_id), error);
+      return ["Attendance files were saved, but final results and fines could not be refreshed. Recovery is scheduled automatically. Do not upload the same files again."];
+    } catch (recoveryError) {
+      console.error("Could not schedule derived result recovery:", recoveryError);
+      return ["Attendance files were saved, but recovery could not be scheduled. Contact an administrator. Do not upload the same files again."];
+    }
   }
 }
 
@@ -5070,6 +5042,7 @@ async function getManualAttendanceEvent(
   attendanceType: "manual" | "zero_attendance",
   collegeValue: unknown,
   yearLevelValue: unknown,
+  requestedEvent?: AttendanceEventRecord | null,
 ) {
   if (attendanceType === "zero_attendance") return null;
 
@@ -5079,7 +5052,7 @@ async function getManualAttendanceEvent(
   );
 
   if (eventId) {
-    const event = await getAttendanceEventById(client, eventId);
+    const event = requestedEvent === undefined ? await getAttendanceEventById(client, eventId) : requestedEvent;
     if (!event) throw createValidationError("Attendance event not found.", 404);
     await assertEventCollegeNotExempt(
       client,
@@ -5139,24 +5112,6 @@ async function countCollegeEventsForManualRecord(
   return Number(fallbackCount.rows[0]?.total ?? 0);
 }
 
-async function getPenaltyForAbsenceCount(
-  client: PoolClient,
-  noOfAbsences: number,
-) {
-  const result = await client.query<{ id: string; prescribed_penalty: string }>(
-    `
-      SELECT id, prescribed_penalty
-      FROM penalties
-      WHERE no_of_absences <= $1
-      ORDER BY no_of_absences DESC, id DESC
-      LIMIT 1
-    `,
-    [noOfAbsences],
-  );
-
-  return result.rows[0] ?? null;
-}
-
 function penaltyResultToFine(record: PenaltyResultRecord): FineRecord {
   return {
     id: record.id,
@@ -5178,76 +5133,29 @@ function penaltyResultToFine(record: PenaltyResultRecord): FineRecord {
   };
 }
 
-async function upsertPenaltyResultForManualRecord(
-  client: PoolClient,
-  record: ManualAttendanceRecord,
-) {
-  const isEventAttendance =
-    Boolean(record.event_id) &&
-    record.attendance_type !== "zero_attendance" &&
-    cleanText(record.remarks).toLowerCase() !==
-      ZERO_ATTENDANCE_REMARK.toLowerCase();
-  const noOfAbsences = isEventAttendance
-    ? 0
-    : Number(record.no_of_absences || 0);
-
-  if (noOfAbsences <= 0) {
-    await client.query(
-      `
-        DELETE FROM penalty_results
-        WHERE school_year_id IS NOT DISTINCT FROM $1
-          AND LOWER(TRIM(student_id)) = LOWER(TRIM($2))
-          AND source_table = 'manual_attendance_records'
-          AND source_record_id = $3
-      `,
-      [record.school_year_id, record.student_id, record.id],
-    );
-    return null;
+async function readManualPenaltyResults(client: PoolClient, records: ManualAttendanceRecord[]) {
+  const keysByYear = new Map<string | null, Set<string>>();
+  for (const record of records) {
+    const year = record.school_year_id;
+    const keys = keysByYear.get(year) ?? new Set<string>();
+    keys.add(cleanText(record.student_id).toLowerCase());
+    keysByYear.set(year, keys);
   }
-
-  const penalty = await getPenaltyForAbsenceCount(client, noOfAbsences);
-  const prescribedPenalty =
-    penalty?.prescribed_penalty ?? "No prescribed penalty configured.";
-  const result = await client.query<PenaltyResultRecord>(
-    `
-      INSERT INTO penalty_results (
-        school_year_id,
-        student_id,
-        name,
-        no_of_absences,
-        penalty_id,
-        prescribed_penalty,
-        status,
-        source_table,
-        source_record_id
-      )
-      VALUES ($1, $2, $3, $4, $5, $6, 'unpaid', 'manual_attendance_records', $7)
-      ON CONFLICT (school_year_id, (LOWER(TRIM(student_id))))
-      DO UPDATE SET
-        name = EXCLUDED.name,
-        no_of_absences = EXCLUDED.no_of_absences,
-        penalty_id = EXCLUDED.penalty_id,
-        prescribed_penalty = EXCLUDED.prescribed_penalty,
-        source_table = EXCLUDED.source_table,
-        source_record_id = EXCLUDED.source_record_id,
-        updated_at = NOW()
-      RETURNING *
-    `,
-    [
-      record.school_year_id,
-      record.student_id,
-      record.name,
-      noOfAbsences,
-      penalty?.id ?? null,
-      prescribedPenalty,
-      record.id,
-    ],
-  );
-
-  return result.rows[0];
+  const result = new Map<string, PenaltyResultRecord>();
+  for (const [year, keys] of keysByYear) {
+    const { rows } = await client.query<PenaltyResultRecord>(`
+      SELECT * FROM penalty_results
+      WHERE school_year_id IS NOT DISTINCT FROM $1::uuid AND LOWER(TRIM(student_id)) = ANY($2::text[])
+    `, [year, [...keys]]);
+    for (const row of rows) result.set(JSON.stringify([row.school_year_id, cleanText(row.student_id).toLowerCase()]), row);
+  }
+  return records.map(record => {
+    const penalty = result.get(JSON.stringify([record.school_year_id, cleanText(record.student_id).toLowerCase()]));
+    return penalty ? penaltyResultToFine(penalty) : null;
+  });
 }
 
-async function lockManualAttendanceTransaction(client: PoolClient) {
+export async function lockManualAttendanceTransaction(client: PoolClient) {
   // Also extend the lock wait itself, not only the work after it is acquired.
   await client.query("SELECT set_config('statement_timeout','180000ms',true)");
   await client.query("SELECT set_config('lock_timeout','60000ms',true)");
@@ -5276,15 +5184,9 @@ async function insertManualAttendanceRecord(client: PoolClient, input: RawImport
     attendanceType,
     recordCollege,
     row.yearLevel,
+    requestedEvent,
   );
-  const schoolYearId =
-    event?.school_year_id ??
-    (await resolveSchoolYearId(
-      client,
-      (input as Record<string, unknown>).schoolYearId ??
-        (input as Record<string, unknown>).school_year_id,
-      [row.scannedAt],
-    ));
+  const schoolYearId = event?.school_year_id ?? masterlistYearId;
   const noOfAbsences =
     attendanceType === "manual" && event
       ? 0
@@ -5339,10 +5241,6 @@ async function insertManualAttendanceRecord(client: PoolClient, input: RawImport
     ...manualRecord,
     event_name: event?.name ?? null,
   });
-  const penaltyResult = await upsertPenaltyResultForManualRecord(
-    client,
-    manualRecord,
-  );
 
   return {
     event,
@@ -5352,7 +5250,7 @@ async function insertManualAttendanceRecord(client: PoolClient, input: RawImport
     },
     record,
     records: [record],
-    fine: penaltyResult ? penaltyResultToFine(penaltyResult) : null,
+    fine: null as FineRecord | null,
   };
 }
 
@@ -5369,10 +5267,12 @@ async function saveManualAttendanceInputs(inputs: RawImportRow[], onProgress?: M
     }
     if (context) { for (const schoolYearId of new Set(results.map(result=>result.manualRecord.school_year_id))) context.defer({schoolYearId}); }
     else await refreshDerivedAttendanceResultsForSchoolYearsWithClient(client, results.map(result => result.manualRecord.school_year_id), progress => {
-      const stages = { refreshing_final_results: ["Refreshing final results", 0], refreshing_calculations: ["Refreshing calculations", 1], refreshing_penalties: ["Refreshing penalties", 2] } as const;
+      const stages = { refreshing_final_results: ["Refreshing final results", 0], refreshing_penalties: ["Refreshing penalties", 1] } as const;
       const [message, index] = stages[progress.stage];
-      onProgress?.(progress.stage, 70 + 27 * ((progress.scopeIndex - 1) * 3 + index) / (progress.scopeTotal * 3), message);
+      onProgress?.(progress.stage, 70 + 27 * ((progress.scopeIndex - 1) * 2 + index) / (progress.scopeTotal * 2), message);
     });
+    const fines = await readManualPenaltyResults(client, results.map(result => result.manualRecord));
+    results.forEach((result, index) => { result.fine = fines[index]; });
     onProgress?.("committing", 98, "Committing");
     return results;
   });
@@ -5665,15 +5565,12 @@ async function updateManualAttendanceRecord(
     ],
   );
   const manualRecord = updatedResult.rows[0];
-  const penaltyResult = await upsertPenaltyResultForManualRecord(
-    client,
-    manualRecord,
-  );
 
   await refreshDerivedAttendanceResultsForSchoolYearsWithClient(client, [
     existingRecord.school_year_id,
     manualRecord.school_year_id,
   ]);
+  const [fine] = await readManualPenaltyResults(client, [manualRecord]);
 
   return {
     event,
@@ -5691,7 +5588,7 @@ async function updateManualAttendanceRecord(
         event_name: event?.name ?? existingRecord.event_name ?? null,
       }),
     ],
-    fine: penaltyResult ? penaltyResultToFine(penaltyResult) : null,
+    fine,
   };
 }
 
@@ -5991,9 +5888,7 @@ async function recomputeAttendanceAfterImportVisibilityChange(
     : context.schoolYearIds.map((schoolYearId) => schoolYearId || undefined);
 
   for (const schoolYearId of schoolYearScopes) {
-    await refreshAttendanceFinalResultsWithClient(client, { schoolYearId });
-    await refreshCalculationResultsWithClient(client, { schoolYearId });
-    await refreshPenaltyResultsForSchoolYearWithClient(client, schoolYearId);
+    await processAttendanceChangeWithClient(client, { schoolYearIds: [schoolYearId], reason: "attendance_source_change" });
   }
 }
 
@@ -6941,9 +6836,7 @@ export async function mergeAttendanceEvents(input: {
       ...currentScopeStudents,
     ]);
     const schoolYearId = impact.targetEvent.school_year_id ?? undefined;
-    await refreshAttendanceFinalResultsWithClient(client, { schoolYearId });
-    await refreshCalculationResultsWithClient(client, { schoolYearId });
-    await refreshPenaltyResultsForSchoolYearWithClient(client, schoolYearId);
+    await processAttendanceChangeWithClient(client, { schoolYearIds: [schoolYearId], reason: "attendance_source_change" });
 
     const targetEvent = await getAttendanceEventById(client, impact.targetEvent.id);
     return {
@@ -7251,9 +7144,7 @@ export async function deleteAttendanceEvent(id: string) {
       eventRosterCollegeKeys,
     );
     const schoolYearId = existing.school_year_id ?? undefined;
-    await refreshAttendanceFinalResultsWithClient(client, { schoolYearId });
-    await refreshCalculationResultsWithClient(client, { schoolYearId });
-    await refreshPenaltyResultsForSchoolYearWithClient(client, schoolYearId);
+    await processAttendanceChangeWithClient(client, { schoolYearIds: [schoolYearId], reason: "attendance_source_change" });
 
     return existing;
   });
@@ -8509,7 +8400,6 @@ export async function prepareMasterlistDerivedRefresh(client: PoolClient, school
   const { rows } = await client.query<{ student_key: string }>(`
     SELECT student_number_key AS student_key FROM student_masterlist WHERE school_year_id = $1
     UNION SELECT public.masterlist_student_number_key(student_id) FROM attendance_final_results WHERE school_year_id = $1
-    UNION SELECT public.masterlist_student_number_key(student_id) FROM calculation_results WHERE school_year_id = $1 AND calculation_scope_key = 'school_year'
     UNION SELECT public.masterlist_student_number_key(student_id) FROM penalty_results WHERE school_year_id = $1
     ORDER BY student_key`, [schoolYearId]);
   return rows.map(row => row.student_key);
@@ -11377,6 +11267,7 @@ export async function refreshAttendanceFinalResults(
       client,
       options.schoolYearId,
     );
+    await bumpDerivedResultVersionWithClient(client, options.schoolYearId);
     return rows;
   });
 }
@@ -11576,8 +11467,6 @@ export async function updateAttendanceFinalResultProfile(
               SELECT 1 FROM attendance_requests WHERE LOWER(TRIM(student_id)) = LOWER(TRIM($1))
               UNION ALL
               SELECT 1 FROM attendance_final_results WHERE LOWER(TRIM(student_id)) = LOWER(TRIM($1))
-              UNION ALL
-              SELECT 1 FROM calculation_results WHERE LOWER(TRIM(student_id)) = LOWER(TRIM($1))
               UNION ALL
               SELECT 1 FROM penalty_results WHERE LOWER(TRIM(student_id)) = LOWER(TRIM($1))
               UNION ALL
@@ -11807,10 +11696,6 @@ export async function updateAttendanceFinalResultProfile(
           table: "attendance_final_results",
           scope: "destination.school_year_id IS NOT DISTINCT FROM source.school_year_id AND destination.import_id IS NOT DISTINCT FROM source.import_id",
         },
-        {
-          table: "calculation_results",
-          scope: "destination.school_year_id IS NOT DISTINCT FROM source.school_year_id AND destination.calculation_scope_key = source.calculation_scope_key",
-        },
       ]) {
         await client.query(
           `
@@ -11913,7 +11798,6 @@ export async function updateAttendanceFinalResultProfile(
         "manual_attendance_records",
         "attendance_requests",
         "attendance_final_results",
-        "calculation_results",
         "penalty_results",
         "fines",
       ]) {
@@ -11934,9 +11818,9 @@ export async function updateAttendanceFinalResultProfile(
       client,
       affectedSchoolYearIds,
       ({ stage, scopeIndex, scopeTotal }) => {
-        const phase = { refreshing_final_results: 0, refreshing_calculations: 1, refreshing_penalties: 2 }[stage];
-        const label = { refreshing_final_results: "Rebuilding final attendance results", refreshing_calculations: "Refreshing calculations", refreshing_penalties: "Refreshing penalties" }[stage];
-        emit(55 + Math.floor(36 * ((scopeIndex - 1) * 3 + phase) / (scopeTotal * 3)), `${label} (school year ${scopeIndex}/${scopeTotal}).`);
+        const phase = { refreshing_final_results: 0, refreshing_penalties: 1 }[stage];
+        const label = { refreshing_final_results: "Rebuilding final attendance results", refreshing_penalties: "Refreshing penalties" }[stage];
+        emit(55 + Math.floor(36 * ((scopeIndex - 1) * 2 + phase) / (scopeTotal * 2)), `${label} (school year ${scopeIndex}/${scopeTotal}).`);
       },
     );
 
@@ -12195,7 +12079,7 @@ export async function setStudentEventAttendances(
     const { schoolYearId, ...saved } = await writeStudentEventAttendancesWithClient(client, finalResultId, changes, updatedBy, onProgress);
     if (saved.updatedCount) {
       await refreshDerivedAttendanceResultsForSchoolYearsWithClient(client, [schoolYearId], ({ stage }) => {
-        const progress = { refreshing_final_results: 52, refreshing_calculations: 65, refreshing_penalties: 77 };
+        const progress = { refreshing_final_results: 52, refreshing_penalties: 77 };
         emit(stage, progress[stage], `${stage.replace(/_/g, " ")}: recalculating school-year results.`);
       });
     }
@@ -13445,10 +13329,6 @@ export async function createEventCollegeExemptions(input: {
             percent: 56,
             message: "Refreshing final attendance results.",
           },
-          refreshing_calculations: {
-            percent: 72,
-            message: "Refreshing attendance calculations.",
-          },
           refreshing_penalties: {
             percent: 88,
             message: "Refreshing fines and penalties.",
@@ -13867,10 +13747,6 @@ export async function deleteEventExemptionsByIds(input: {
             percent: 54,
             message: "Refreshing final attendance results.",
           },
-          refreshing_calculations: {
-            percent: 72,
-            message: "Refreshing attendance calculations.",
-          },
           refreshing_penalties: {
             percent: 88,
             message: "Refreshing fines and penalties.",
@@ -14139,10 +14015,6 @@ export async function createEventYearLevelExemptions(input: {
           refreshing_final_results: {
             percent: 56,
             message: "Refreshing final attendance results.",
-          },
-          refreshing_calculations: {
-            percent: 72,
-            message: "Refreshing attendance calculations.",
           },
           refreshing_penalties: {
             percent: 88,

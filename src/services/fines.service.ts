@@ -9,7 +9,8 @@ import {
 } from "../database/model/schema.model";
 import { DEFAULT_PENALTIES } from "../database/seeder/penalties.seeder";
 import { isMasterlistActiveForSchoolYear, masterlistActiveError, ZERO_ATTENDANCE_MASTERLIST_MESSAGE } from "./masterlist.service";
-import { pool, query, withTransaction } from "../lib/db";
+import { query, withTransaction } from "../lib/db";
+import type { PoolClient } from "pg";
 import {
   getAttendanceFinalResultVisibilitySql,
   getAttendanceRecordVisibilitySql,
@@ -22,7 +23,9 @@ import {
   getResolvedStudentYearLevelKeySql,
   normalizeCollegeKey,
   normalizeYearLevelKey,
-  refreshCalculationResults,
+  processAttendanceChangeWithClient,
+  bumpDerivedResultVersionWithClient,
+  lockManualAttendanceTransaction,
   refreshPenaltyResultsForSchoolYearWithClient,
 } from "./attendance.service";
 
@@ -111,8 +114,8 @@ function getSchoolYearRangeFromDate(value: Date = new Date()) {
   };
 }
 
-async function ensureCurrentSchoolYear() {
-  const active = await query<SchoolYearRecord>(
+async function ensureCurrentSchoolYear(client: PoolClient) {
+  const active = await client.query<SchoolYearRecord>(
     `
       SELECT *
       FROM school_years
@@ -125,7 +128,7 @@ async function ensureCurrentSchoolYear() {
   if (active.rows[0]) return active.rows[0];
 
   const range = getSchoolYearRangeFromDate();
-  const existing = await query<SchoolYearRecord>(
+  const existing = await client.query<SchoolYearRecord>(
     `
       SELECT *
       FROM school_years
@@ -142,7 +145,7 @@ async function ensureCurrentSchoolYear() {
     );
   }
 
-  const result = await query<SchoolYearRecord>(
+  const result = await client.query<SchoolYearRecord>(
     `
       INSERT INTO school_years (name, semester, starts_at, ends_at)
       VALUES ($1, 'first_semester', $2, $3)
@@ -159,11 +162,11 @@ async function ensureCurrentSchoolYear() {
   return result.rows[0];
 }
 
-async function resolveSchoolYearId(schoolYearId?: string | null) {
+async function resolveSchoolYearId(client: PoolClient, schoolYearId?: string | null) {
   const cleanSchoolYearId = cleanOptionalText(schoolYearId);
 
   if (cleanSchoolYearId) {
-    const result = await query<SchoolYearRecord>(
+    const result = await client.query<SchoolYearRecord>(
       `
         SELECT *
         FROM school_years
@@ -180,7 +183,7 @@ async function resolveSchoolYearId(schoolYearId?: string | null) {
     return result.rows[0].id;
   }
 
-  return (await ensureCurrentSchoolYear()).id;
+  return (await ensureCurrentSchoolYear(client)).id;
 }
 
 function validateZeroAttendanceInput(input: ZeroAttendanceFineInput) {
@@ -218,161 +221,89 @@ export async function listPenalties() {
   return result.rows;
 }
 
-export async function getPenaltyByAbsences(noOfAbsences: number) {
-  const result = await query<PenaltyRecord>(
+export async function getPenaltyByAbsences(noOfAbsences: number, client?: PoolClient) {
+  const sql =
     `
       SELECT *
       FROM penalties
       WHERE no_of_absences <= $1
       ORDER BY no_of_absences DESC
       LIMIT 1
-    `,
-    [noOfAbsences],
-  );
+    `;
+  const result = client ? await client.query<PenaltyRecord>(sql, [noOfAbsences]) : await query<PenaltyRecord>(sql, [noOfAbsences]);
 
   return result.rows[0] ?? null;
 }
 
-export async function upsertPenalty(
-  noOfAbsences: number,
-  prescribedPenalty: string,
-) {
-  const cleanPenalty = validatePenaltyInput(noOfAbsences, prescribedPenalty);
+async function refreshActivePenaltyResults(client: PoolClient) {
+  const { rows } = await client.query<{ id: string }>("SELECT id FROM school_years WHERE is_active = TRUE ORDER BY id");
+  for (const { id } of rows) {
+    await refreshPenaltyResultsForSchoolYearWithClient(client, id);
+    await bumpDerivedResultVersionWithClient(client, id, false);
+  }
+}
 
-  const result = await query<PenaltyRecord>(
-    `
+async function upsertPenaltyWithClient(client: PoolClient, noOfAbsences: number, prescribedPenalty: string) {
+  const cleanPenalty = validatePenaltyInput(noOfAbsences, prescribedPenalty);
+  const result = await client.query<PenaltyRecord>(`
       INSERT INTO penalties (no_of_absences, prescribed_penalty)
       VALUES ($1, $2)
-      ON CONFLICT (no_of_absences)
-      DO UPDATE SET
-        prescribed_penalty = EXCLUDED.prescribed_penalty,
-        updated_at = NOW()
+      ON CONFLICT (no_of_absences) DO UPDATE SET
+        prescribed_penalty = EXCLUDED.prescribed_penalty, updated_at = NOW()
       RETURNING *
-    `,
-    [noOfAbsences, cleanPenalty],
-  );
-
+    `, [noOfAbsences, cleanPenalty]);
+  await client.query("UPDATE fines SET prescribed_penalty = $2, updated_at = NOW() WHERE penalty_id = $1", [result.rows[0].id, cleanPenalty]);
   return result.rows[0];
 }
 
-export async function updatePenalty(
-  id: string,
-  noOfAbsences: number,
-  prescribedPenalty: string,
-) {
+export async function upsertPenalty(noOfAbsences: number, prescribedPenalty: string) {
+  return withTransaction(async client => {
+    await lockManualAttendanceTransaction(client);
+    const row = await upsertPenaltyWithClient(client, noOfAbsences, prescribedPenalty);
+    await refreshActivePenaltyResults(client);
+    return row;
+  });
+}
+
+export async function updatePenalty(id: string, noOfAbsences: number, prescribedPenalty: string) {
   const cleanPenalty = validatePenaltyInput(noOfAbsences, prescribedPenalty);
-
-  const duplicate = await query<PenaltyRecord>(
-    `
-      SELECT *
-      FROM penalties
-      WHERE no_of_absences = $1
-        AND id <> $2
-      LIMIT 1
-    `,
-    [noOfAbsences, id],
-  );
-
-  if (duplicate.rows[0]) {
-    throw new Error("A penalty for this number of absences already exists.");
-  }
-
-  const result = await query<PenaltyRecord>(
-    `
-      UPDATE penalties
-      SET no_of_absences = $2,
-          prescribed_penalty = $3,
-          updated_at = NOW()
-      WHERE id = $1
-      RETURNING *
-    `,
-    [id, noOfAbsences, cleanPenalty],
-  );
-
-  if (!result.rows[0]) {
-    throw new Error("Penalty not found.");
-  }
-
-  await query(
-    `
-      UPDATE fines
-      SET prescribed_penalty = $2,
-          updated_at = NOW()
-      WHERE penalty_id = $1
-    `,
-    [id, cleanPenalty],
-  );
-
-  await query(
-    `
-      UPDATE penalty_results
-      SET prescribed_penalty = $2,
-          updated_at = NOW()
-      WHERE penalty_id = $1
-    `,
-    [id, cleanPenalty],
-  );
-
-  return result.rows[0];
+  return withTransaction(async client => {
+    await lockManualAttendanceTransaction(client);
+    const duplicate = await client.query<PenaltyRecord>("SELECT * FROM penalties WHERE no_of_absences = $1 AND id <> $2 LIMIT 1", [noOfAbsences, id]);
+    if (duplicate.rows[0]) throw new Error("A penalty for this number of absences already exists.");
+    const result = await client.query<PenaltyRecord>(`
+      UPDATE penalties SET no_of_absences = $2, prescribed_penalty = $3, updated_at = NOW()
+      WHERE id = $1 RETURNING *`, [id, noOfAbsences, cleanPenalty]);
+    if (!result.rows[0]) throw new Error("Penalty not found.");
+    await client.query("UPDATE fines SET prescribed_penalty = $2, updated_at = NOW() WHERE penalty_id = $1", [id, cleanPenalty]);
+    await refreshActivePenaltyResults(client);
+    return result.rows[0];
+  });
 }
 
 export async function deletePenalty(id: string) {
-  const existing = await query<PenaltyRecord>(
-    `
-      SELECT *
-      FROM penalties
-      WHERE id = $1
-      LIMIT 1
-    `,
-    [id],
-  );
-
-  if (!existing.rows[0]) {
-    throw new Error("Penalty not found.");
-  }
-
-  await query(
-    `
-      UPDATE fines
-      SET penalty_id = NULL,
-          updated_at = NOW()
-      WHERE penalty_id = $1
-    `,
-    [id],
-  );
-
-  await query(
-    `
-      UPDATE penalty_results
-      SET penalty_id = NULL,
-          updated_at = NOW()
-      WHERE penalty_id = $1
-    `,
-    [id],
-  );
-
-  const result = await query<PenaltyRecord>(
-    `
-      DELETE FROM penalties
-      WHERE id = $1
-      RETURNING *
-    `,
-    [id],
-  );
-
-  return result.rows[0];
+  return withTransaction(async client => {
+    await lockManualAttendanceTransaction(client);
+    const existing = await client.query<PenaltyRecord>("SELECT * FROM penalties WHERE id = $1 LIMIT 1", [id]);
+    if (!existing.rows[0]) throw new Error("Penalty not found.");
+    await client.query("UPDATE fines SET penalty_id = NULL, updated_at = NOW() WHERE penalty_id = $1", [id]);
+    // Existing foreign keys null deleted rule IDs without changing historical penalty text.
+    const result = await client.query<PenaltyRecord>("DELETE FROM penalties WHERE id = $1 RETURNING *", [id]);
+    await refreshActivePenaltyResults(client);
+    return result.rows[0];
+  });
 }
 
 export async function seedDefaultPenalties() {
-  const rows: PenaltyRecord[] = [];
-
-  for (const penalty of DEFAULT_PENALTIES) {
-    rows.push(
-      await upsertPenalty(penalty.no_of_absences, penalty.prescribed_penalty),
-    );
-  }
-
-  return rows;
+  return withTransaction(async client => {
+    await lockManualAttendanceTransaction(client);
+    const rows: PenaltyRecord[] = [];
+    for (const penalty of DEFAULT_PENALTIES) {
+      rows.push(await upsertPenaltyWithClient(client, penalty.no_of_absences, penalty.prescribed_penalty));
+    }
+    await refreshActivePenaltyResults(client);
+    return rows;
+  });
 }
 
 export async function listFines(
@@ -436,13 +367,14 @@ export async function listFines(
 }
 
 async function getAttendanceEventCount(
+  client: PoolClient,
   input: ReturnType<typeof validateZeroAttendanceInput>,
   schoolYearId: string,
 ) {
   const collegeKey = normalizeCollegeKey(input.college);
   if (!collegeKey) return 0;
 
-  const result = await query<{ total: number }>(
+  const result = await client.query<{ total: number }>(
     `
       WITH ${ATTENDANCE_EVENT_ROSTER_SCOPE_CTE_SQL}
       SELECT COUNT(DISTINCT roster.event_id)::INT AS total
@@ -462,6 +394,7 @@ async function getAttendanceEventCount(
 }
 
 async function upsertStudentRecord(
+  client: PoolClient,
   input: ReturnType<typeof validateZeroAttendanceInput>,
 ) {
   const values = [
@@ -472,7 +405,7 @@ async function upsertStudentRecord(
     input.program,
     input.institution,
   ];
-  const updated = await query<StudentRecord>(
+  const updated = await client.query<StudentRecord>(
     `
       UPDATE students
       SET name = $2,
@@ -495,7 +428,7 @@ async function upsertStudentRecord(
 
   if (updated.rows[0]) return updated.rows[0];
 
-  const inserted = await query<StudentRecord>(
+  const inserted = await client.query<StudentRecord>(
     `
       INSERT INTO students (student_id, name, year_level, college, program, institution)
       VALUES ($1, $2, $3, $4, $5, $6)
@@ -516,11 +449,12 @@ async function upsertStudentRecord(
 }
 
 async function upsertZeroAttendanceRecord(
+  client: PoolClient,
   input: ReturnType<typeof validateZeroAttendanceInput>,
   schoolYearId: string,
   noOfAbsences: number,
 ) {
-  const existing = await query<AttendanceRecord>(
+  const existing = await client.query<AttendanceRecord>(
     `
       SELECT *
       FROM attendance_records
@@ -536,7 +470,7 @@ async function upsertZeroAttendanceRecord(
   );
 
   if (existing.rows[0]) {
-    const result = await query<AttendanceRecord>(
+    const result = await client.query<AttendanceRecord>(
       `
         UPDATE attendance_records
         SET name = $2,
@@ -566,7 +500,7 @@ async function upsertZeroAttendanceRecord(
     return result.rows[0];
   }
 
-  const result = await query<AttendanceRecord>(
+  const result = await client.query<AttendanceRecord>(
     `
       INSERT INTO attendance_records (
         school_year_id,
@@ -602,6 +536,7 @@ async function upsertZeroAttendanceRecord(
 }
 
 async function upsertFineForZeroAttendance(
+  client: PoolClient,
   attendanceRecord: AttendanceRecord,
   penalty: PenaltyRecord | null,
 ) {
@@ -614,7 +549,7 @@ async function upsertFineForZeroAttendance(
   const prescribedPenalty =
     penalty?.prescribed_penalty ?? "No prescribed penalty configured.";
 
-  const existing = await query<FineRecord>(
+  const existing = await client.query<FineRecord>(
     `
       SELECT *
       FROM fines
@@ -625,7 +560,7 @@ async function upsertFineForZeroAttendance(
   );
 
   if (existing.rows[0]) {
-    const result = await query<FineRecord>(
+    const result = await client.query<FineRecord>(
       `
         UPDATE fines
         SET school_year_id = $2,
@@ -651,7 +586,7 @@ async function upsertFineForZeroAttendance(
     return result.rows[0];
   }
 
-  const result = await query<FineRecord>(
+  const result = await client.query<FineRecord>(
     `
       INSERT INTO fines (
         school_year_id,
@@ -683,38 +618,29 @@ export async function registerZeroAttendanceFine(
   input: ZeroAttendanceFineInput,
 ) {
   const cleanInput = validateZeroAttendanceInput(input);
-  const schoolYearId = await resolveSchoolYearId(cleanInput.schoolYearId);
-  const client = await pool.connect();
-  try {
+  return withTransaction(async client => {
+    await lockManualAttendanceTransaction(client);
+    const schoolYearId = await resolveSchoolYearId(client, cleanInput.schoolYearId);
     if (await isMasterlistActiveForSchoolYear(client, schoolYearId)) throw masterlistActiveError(ZERO_ATTENDANCE_MASTERLIST_MESSAGE);
-  } finally { client.release(); }
-  const totalEvents = await getAttendanceEventCount(cleanInput, schoolYearId);
-
-  await upsertStudentRecord(cleanInput);
-
-  const attendanceRecord = await upsertZeroAttendanceRecord(
-    cleanInput,
-    schoolYearId,
-    totalEvents,
-  );
-  const penalty =
-    totalEvents > 0 ? await getPenaltyByAbsences(totalEvents) : null;
-  const fine = await upsertFineForZeroAttendance(attendanceRecord, penalty);
-
-  await refreshCalculationResults({ schoolYearId });
-
-  return {
-    attendanceRecord,
-    fine: fine
-      ? {
-          ...fine,
-          attendance_event_id: attendanceRecord.event_id ?? null,
-          attendance_remarks: attendanceRecord.remarks ?? null,
-        }
-      : null,
-    totalEvents,
-    penalty,
-  };
+    const totalEvents = await getAttendanceEventCount(client, cleanInput, schoolYearId);
+    await upsertStudentRecord(client, cleanInput);
+    const attendanceRecord = await upsertZeroAttendanceRecord(client, cleanInput, schoolYearId, totalEvents);
+    const penalty = totalEvents > 0 ? await getPenaltyByAbsences(totalEvents, client) : null;
+    const fine = await upsertFineForZeroAttendance(client, attendanceRecord, penalty);
+    await processAttendanceChangeWithClient(client, { schoolYearIds: [schoolYearId], studentIds: [cleanInput.studentId], reason: "legacy_zero_attendance" });
+    return {
+      attendanceRecord,
+      fine: fine
+        ? {
+            ...fine,
+            attendance_event_id: attendanceRecord.event_id ?? null,
+            attendance_remarks: attendanceRecord.remarks ?? null,
+          }
+        : null,
+      totalEvents,
+      penalty,
+    };
+  });
 }
 
 export async function getFineSummary(schoolYearId?: string) {
@@ -779,15 +705,6 @@ export async function listPenaltyResults(
       pr.source_table <> 'attendance_final_results'
       OR ${getAttendanceFinalResultVisibilitySql("afr")}
     )`,
-    `(
-      pr.source_table <> 'calculation_results'
-      OR NOT EXISTS (
-        SELECT 1
-        FROM attendance_imports hidden_import
-        WHERE hidden_import.id = ANY(COALESCE(cr.import_ids, ARRAY[]::uuid[]))
-          AND hidden_import.deleted_at IS NOT NULL
-      )
-    )`,
   ];
   const params: unknown[] = [];
 
@@ -813,26 +730,21 @@ export async function listPenaltyResults(
         pr.*,
         COALESCE(
           NULLIF(TRIM(afr.college), ''),
-          NULLIF(TRIM(cr.college), ''),
           NULLIF(TRIM(mar.college), ''),
           NULLIF(TRIM(scope_student.college), '')
         ) AS college,
         COALESCE(
           NULLIF(TRIM(afr.program), ''),
-          NULLIF(TRIM(cr.program), ''),
           NULLIF(TRIM(mar.program), ''),
           NULLIF(TRIM(scope_student.program), '')
         ) AS program,
-        COALESCE(manual_event.event_order, calculation_event.event_order) AS event_order,
-        COALESCE(manual_event.event_start_at, calculation_event.event_start_at, afr.latest_scanned_at) AS event_start_at,
-        COALESCE(manual_event.event_end_at, calculation_event.event_end_at, afr.latest_scanned_at) AS event_end_at
+        manual_event.event_order AS event_order,
+        COALESCE(manual_event.event_start_at, afr.latest_scanned_at) AS event_start_at,
+        COALESCE(manual_event.event_end_at, afr.latest_scanned_at) AS event_end_at
       FROM penalty_results pr
       LEFT JOIN attendance_final_results afr
         ON pr.source_table = 'attendance_final_results'
         AND afr.id = pr.source_record_id
-      LEFT JOIN calculation_results cr
-        ON pr.source_table = 'calculation_results'
-        AND cr.id = pr.source_record_id
       LEFT JOIN manual_attendance_records mar
         ON pr.source_table = 'manual_attendance_records'
         AND mar.id = pr.source_record_id
@@ -843,24 +755,13 @@ export async function listPenaltyResults(
         WHERE LOWER(TRIM(student.student_id)) = LOWER(TRIM(pr.student_id))
         LIMIT 1
       ) scope_student ON TRUE
-      LEFT JOIN LATERAL (
-        SELECT
-          MIN(ae.event_order) AS event_order,
-          MIN(ae.event_start_at) AS event_start_at,
-          MIN(ae.event_end_at) AS event_end_at,
-          MIN(COALESCE(ae.event_start_at, ae.event_end_at, ai.created_at)) AS event_sort_at
-        FROM attendance_imports ai
-        LEFT JOIN attendance_events ae ON ae.id = ai.event_id
-        WHERE ai.id = ANY(COALESCE(cr.import_ids, ARRAY[]::uuid[]))
-          AND ai.deleted_at IS NULL
-      ) calculation_event ON TRUE
       ${clauses.length ? `WHERE ${clauses.join(" AND ")}` : ""}
       ORDER BY
-        COALESCE(manual_event.event_order, calculation_event.event_order) ASC NULLS LAST,
+        manual_event.event_order ASC NULLS LAST,
         COALESCE(
           manual_event.event_start_at,
           manual_event.event_end_at,
-          calculation_event.event_sort_at,
+          afr.latest_scanned_at,
           pr.updated_at,
           pr.created_at
         ) ASC,
@@ -889,15 +790,6 @@ export async function listPenaltyResultColleges(schoolYearId?: string) {
       pr.source_table <> 'attendance_final_results'
       OR ${getAttendanceFinalResultVisibilitySql("afr")}
     )`,
-    `(
-      pr.source_table <> 'calculation_results'
-      OR NOT EXISTS (
-        SELECT 1
-        FROM attendance_imports hidden_import
-        WHERE hidden_import.id = ANY(COALESCE(cr.import_ids, ARRAY[]::uuid[]))
-          AND hidden_import.deleted_at IS NOT NULL
-      )
-    )`,
   ];
 
   if (schoolYearId) {
@@ -912,9 +804,6 @@ export async function listPenaltyResultColleges(schoolYearId?: string) {
       LEFT JOIN attendance_final_results afr
         ON pr.source_table = 'attendance_final_results'
         AND afr.id = pr.source_record_id
-      LEFT JOIN calculation_results cr
-        ON pr.source_table = 'calculation_results'
-        AND cr.id = pr.source_record_id
       LEFT JOIN manual_attendance_records mar
         ON pr.source_table = 'manual_attendance_records'
         AND mar.id = pr.source_record_id
@@ -927,7 +816,6 @@ export async function listPenaltyResultColleges(schoolYearId?: string) {
       CROSS JOIN LATERAL (
         SELECT COALESCE(
           NULLIF(TRIM(afr.college), ''),
-          NULLIF(TRIM(cr.college), ''),
           NULLIF(TRIM(mar.college), ''),
           NULLIF(TRIM(scope_student.college), '')
         ) AS college
@@ -1109,9 +997,12 @@ export async function refreshPenaltyResults(
 ) {
   const schoolYearId = cleanOptionalText(options.schoolYearId) ?? undefined;
 
-  return withTransaction((client) =>
-    refreshPenaltyResultsForSchoolYearWithClient(client, schoolYearId),
-  );
+  return withTransaction(async client => {
+    await lockManualAttendanceTransaction(client);
+    const rows = await refreshPenaltyResultsForSchoolYearWithClient(client, schoolYearId);
+    await bumpDerivedResultVersionWithClient(client, schoolYearId, false);
+    return rows;
+  });
 }
 
 export async function updatePenaltyResult(

@@ -1168,6 +1168,24 @@ export async function index(req: Request, res: Response, next: NextFunction) {
   }
 }
 
+export async function resultsVersion(req: Request, res: Response, next: NextFunction) {
+  try {
+    const schoolYearId = typeof req.query.schoolYearId === "string" ? req.query.schoolYearId.trim() : "";
+    if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(schoolYearId)) {
+      res.status(400).json({ message: "A valid school year ID is required." });
+      return;
+    }
+    const { rows } = await pool.query<{
+      version: string; refreshed_at: Date | null; needs_refresh: boolean; last_error: string | null;
+    }>(`SELECT version, refreshed_at, needs_refresh, last_error FROM derived_result_state WHERE school_year_id = $1`, [schoolYearId]);
+    const state = rows[0];
+    res.json({ schoolYearId, version: Number(state?.version ?? 0), refreshedAt: state?.refreshed_at ?? null,
+      needsRefresh: state?.needs_refresh ?? false, lastError: state?.last_error ?? null });
+  } catch (error) {
+    next(error);
+  }
+}
+
 export async function finalResults(
   req: Request,
   res: Response,

@@ -3,7 +3,7 @@ import { randomUUID } from "node:crypto";
 import { setImmediate, setTimeout } from "node:timers/promises";
 import type { PoolClient } from "pg";
 import type { AttendanceImportProgress, MaintenanceJob } from "../database/model/schema.model";
-import { jobPool, query, withJobTransaction } from "../lib/db";
+import { jobPool, query, withJobTransaction, withTransaction } from "../lib/db";
 import { tryLockAttendanceAbsenceSync, listAttendanceAbsenceSyncLockHolders } from "./attendance.service";
 import { planMasterlistMaintenance, stepMasterlistMaintenance, smallerMasterlistRefreshCursor, reconciliationStage, type MasterlistProgress } from "./masterlist.service";
 
@@ -238,4 +238,52 @@ export async function recoverCommittedRequestReview() {
       AND NOT EXISTS (SELECT 1 FROM maintenance_jobs m WHERE m.kind IN ('masterlist_reconcile','masterlist_presence_rebuild') AND m.status IN ('pending','running','paused'))
     ORDER BY j.updated_at LIMIT 1`);
   if (rows[0]) await runJob(rows[0].id);
+}
+
+
+export async function schedulePendingDerivedRefresh(schoolYearIds: Array<string | null>, error: unknown) {
+  if (!schoolYearIds.length) return;
+  const allYears = schoolYearIds.includes(null);
+  const message = safeError(error);
+  const years = await withTransaction(async client => {
+    const { rows } = await client.query<{ school_year_id: string }>(`
+      INSERT INTO derived_result_state (school_year_id, needs_refresh, last_error, last_error_at)
+      SELECT id, TRUE, $1, NOW() FROM school_years WHERE $2::boolean OR id = ANY($3::uuid[])
+      ON CONFLICT (school_year_id) DO UPDATE SET needs_refresh = TRUE,
+        last_error = EXCLUDED.last_error, last_error_at = EXCLUDED.last_error_at
+      RETURNING school_year_id`, [message, allYears, schoolYearIds.filter(Boolean)]);
+    return rows.map(row => row.school_year_id);
+  });
+  // Job creation is deliberately outside the short metadata transaction. If an
+  // existing operation wins the unique-index race, the durable flag remains.
+  for (const schoolYearId of years) {
+    try {
+      await createOrGetJob("derived_refresh", schoolYearId, { operation: "final", body: { schoolYearId } });
+    } catch (jobError) {
+      if ((jobError as { statusCode?: number }).statusCode !== 409) throw jobError;
+    }
+  }
+}
+
+export async function recoverPendingDerivedRefresh() {
+  if (jobPool.waitingCount || jobPool.totalCount - jobPool.idleCount > 0) return;
+  const { rows } = await jobPool.query<{ school_year_id: string; job_id: string | null }>(`
+    SELECT d.school_year_id, j.id AS job_id
+    FROM derived_result_state d
+    LEFT JOIN maintenance_jobs j ON j.school_year_id = d.school_year_id
+      AND j.kind = 'derived_refresh' AND j.status IN ('pending','running','paused','failed')
+    WHERE d.needs_refresh = TRUE
+      AND NOT EXISTS (SELECT 1 FROM maintenance_jobs m
+        WHERE m.kind IN ('masterlist_reconcile','masterlist_presence_rebuild')
+          AND m.status IN ('pending','running','paused','failed'))
+      AND (j.id IS NULL OR (j.input->>'operation' = 'final' AND (
+        j.status IN ('pending','paused') OR
+        (j.status = 'failed' AND j.updated_at < clock_timestamp() - INTERVAL '5 minutes') OR
+        (j.status = 'running' AND j.heartbeat_at < clock_timestamp() - INTERVAL '5 minutes'))))
+    ORDER BY d.last_error_at NULLS FIRST, d.school_year_id LIMIT 1`);
+  const pending = rows[0];
+  if (!pending) return;
+  const job = pending.job_id ? await getJob(pending.job_id) : await createOrGetJob(
+    "derived_refresh", pending.school_year_id, { operation: "final", body: { schoolYearId: pending.school_year_id } });
+  await runJob(job.id);
 }

@@ -146,10 +146,6 @@ const REQUEST_INSTITUTION_SELECTION = `
      WHERE LOWER(TRIM(f.student_id)) = LOWER(TRIM(ar.student_id))
        AND NULLIF(TRIM(f.institution), '') IS NOT NULL
      ORDER BY f.updated_at DESC LIMIT 1),
-    (SELECT NULLIF(TRIM(c.institution), '') FROM calculation_results c
-     WHERE LOWER(TRIM(c.student_id)) = LOWER(TRIM(ar.student_id))
-       AND NULLIF(TRIM(c.institution), '') IS NOT NULL
-     ORDER BY c.updated_at DESC LIMIT 1),
     '${DEFAULT_REQUEST_INSTITUTION}'
   ) AS institution
 `;
@@ -446,19 +442,6 @@ async function getCurrentStudentDetails(
           NULLIF(TRIM(institution), ''),
           updated_at
         FROM attendance_final_results
-        WHERE LOWER(TRIM(student_id)) = LOWER(TRIM($1))
-
-        UNION ALL
-
-        SELECT
-          5,
-          NULLIF(TRIM(name), ''),
-          NULLIF(TRIM(year_level), ''),
-          NULLIF(TRIM(college), ''),
-          NULLIF(TRIM(program), ''),
-          NULLIF(TRIM(institution), ''),
-          updated_at
-        FROM calculation_results
         WHERE LOWER(TRIM(student_id)) = LOWER(TRIM($1))
 
         UNION ALL
@@ -1699,9 +1682,6 @@ async function applyApprovedDetailsCorrection(
         SELECT school_year_id FROM attendance_final_results
         WHERE LOWER(TRIM(student_id)) = LOWER(TRIM($1))
         UNION ALL
-        SELECT school_year_id FROM calculation_results
-        WHERE LOWER(TRIM(student_id)) = LOWER(TRIM($1))
-        UNION ALL
         SELECT school_year_id FROM fines
         WHERE LOWER(TRIM(student_id)) = LOWER(TRIM($1))
         UNION ALL
@@ -1755,7 +1735,6 @@ async function applyApprovedDetailsCorrection(
     "attendance_records",
     "manual_attendance_records",
     "attendance_final_results",
-    "calculation_results",
   ]) {
     const result = await client.query(
       `
@@ -1832,12 +1811,10 @@ async function applyApprovedDetailsCorrection(
       (progress) => {
         const offsets = {
           refreshing_final_results: 0.28,
-          refreshing_calculations: 0.56,
           refreshing_penalties: 0.8,
         } as const;
         const labels = {
           refreshing_final_results: "Refreshing final attendance results",
-          refreshing_calculations: "Refreshing attendance calculations",
           refreshing_penalties: "Refreshing fines and penalties",
         } as const;
 
@@ -2079,12 +2056,10 @@ export async function reviewAttendanceRequest(
           client, [request.school_year_id], [request.student_id], (progress) => {
             const stages = {
               refreshing_final_results: 60,
-              refreshing_calculations: 75,
               refreshing_penalties: 90,
             } as const;
             const labels = {
               refreshing_final_results: "Refreshing final attendance results.",
-              refreshing_calculations: "Refreshing attendance calculations.",
               refreshing_penalties: "Refreshing fines and penalties.",
             } as const;
             emit({ stage: progress.stage, percent: stages[progress.stage], message: labels[progress.stage] });
@@ -2166,10 +2141,6 @@ export async function reviewAttendanceRequest(
                 refreshing_final_results: {
                   percent: 54,
                   message: "Refreshing final attendance results.",
-                },
-                refreshing_calculations: {
-                  percent: 72,
-                  message: "Refreshing attendance calculations.",
                 },
                 refreshing_penalties: {
                   percent: 89,
@@ -2532,7 +2503,6 @@ export async function reviewAttendanceRequestGroup(
             const report: NonNullable<Parameters<typeof refreshDerivedAttendanceResultsForSchoolYearsWithClient>[2]> = (progress) => {
               const mapped = {
                 refreshing_final_results: { percent: 72, message: "Refreshing final attendance results." },
-                refreshing_calculations: { percent: 83, message: "Refreshing attendance calculations." },
                 refreshing_penalties: { percent: 92, message: "Refreshing fines and penalties." },
               } as const;
               emit({
