@@ -1,4 +1,5 @@
 import { isPlaceholderStudentNumber, normalizeNameKey, normalizeAttendanceStudentKey, normalizeStudentNumberKey } from "./masterlist-normalize";
+import { addResultSearch, resultSort, resultPageRows, type ResultPageOptions } from "../lib/result-page";
 import { isMasterlistActiveForSchoolYear, applyMasterlistReconciliation, reconcileAttendanceRow, resolveStudentAgainstMasterlist, upsertMasterlistStudent, reconcileMasterlistForAttendanceUpload, loadMasterlist, syncMasterlistAbsences, type MasterlistCache, type MasterlistProgress } from "./masterlist.service";
 import path from "path";
 import { createHash } from "crypto";
@@ -7425,7 +7426,8 @@ export async function listAttendanceRecords(
   importIds: string[] = [],
   zeroAttendanceOnly = false,
   excludeUnresolved = false,
-) {
+  pageOptions: ResultPageOptions = {},
+): Promise<AttendanceRecord[]> {
   const clauses: string[] = [getAttendanceRecordVisibilitySql("ar")];
   const params: unknown[] = [];
 
@@ -7464,30 +7466,36 @@ export async function listAttendanceRecords(
     );
   }
 
+  const displayedStudentId = `CASE WHEN ar.masterlist_status = 'unmatched' THEN ar.student_id ELSE ${masterlistProfileSql("ar.student_id", "ar.school_year_id", "student_number", "COALESCE(NULLIF(TRIM(s.student_id), ''), ar.student_id)")} END`;
+  const displayedName = `CASE WHEN ar.masterlist_status = 'unmatched' THEN ar.name ELSE ${masterlistProfileSql("ar.student_id", "ar.school_year_id", "full_name", "COALESCE(NULLIF(TRIM(s.name), ''), ar.name)")} END`;
+  addResultSearch(clauses, params, pageOptions.search, displayedStudentId, displayedName);
   params.push(limit);
   const limitPosition = params.length;
 
   params.push(offset);
   const offsetPosition = params.length;
 
-  const result = await query<AttendanceRecord>(
+  const result = await query<AttendanceRecord & { __page_total?: string }>(
     `
-      SELECT ${ATTENDANCE_RECORD_SELECT}
+      SELECT ${ATTENDANCE_RECORD_SELECT}${pageOptions.onTotal ? ", COUNT(*) OVER() AS __page_total" : ""}
       FROM attendance_records ar
       LEFT JOIN attendance_events ae ON ae.id = ar.event_id
       LEFT JOIN students s ON LOWER(TRIM(s.student_id)) = LOWER(TRIM(ar.student_id))
       ${clauses.length ? `WHERE ${clauses.join(" AND ")}` : ""}
-      ORDER BY
-        ae.event_order ASC NULLS LAST,
+      ORDER BY ${resultSort(pageOptions, { student_id: displayedStudentId, name: displayedName, college: `COALESCE(NULLIF(TRIM(s.college), ''), ar.college)`, no_of_absences: `ar.no_of_absences`, scanned_at: `ar.scanned_at`, updated_at: `ar.updated_at` }, `ae.event_order ASC NULLS LAST,
         COALESCE(ae.event_start_at, ae.event_end_at, ar.scanned_at, ar.created_at) ASC,
         COALESCE(ar.scanned_at, ar.created_at) ASC,
-        ar.created_at ASC
+        ar.created_at ASC`, "ar.id")}
       LIMIT $${limitPosition} OFFSET $${offsetPosition}
     `,
     params,
   );
 
-  return result.rows;
+  if (pageOptions.onTotal && !result.rows.length && offset) {
+    await listAttendanceRecords(1, 0, studentId, eventId, college, schoolYearId, importIds, zeroAttendanceOnly, excludeUnresolved, pageOptions);
+    return [];
+  }
+  return resultPageRows(result.rows, pageOptions);
 }
 
 export async function listAttendanceImports(
@@ -7495,9 +7503,10 @@ export async function listAttendanceImports(
   offset = 0,
   schoolYearId?: string,
   includeDeleted = false,
+  recentSavedOnly = false,
 ) {
   const clauses = [
-    ...(includeDeleted ? [] : ["ai.deleted_at IS NULL"]),
+    ...(recentSavedOnly ? ["ai.deleted_at IS NULL", "ai.status = 'saved'"] : includeDeleted ? [] : ["ai.deleted_at IS NULL"]),
     ...(schoolYearId ? ["ai.school_year_id = $3"] : []),
   ];
   const result = await query<AttendanceImportRecord>(
@@ -7509,11 +7518,10 @@ export async function listAttendanceImports(
       LEFT JOIN users uploader ON uploader.id = ai.uploaded_by
       LEFT JOIN users deleter ON deleter.id = ai.deleted_by
       ${clauses.length ? `WHERE ${clauses.join(" AND ")}` : ""}
-      ORDER BY
-        ai.deleted_at DESC NULLS LAST,
+      ORDER BY ${recentSavedOnly ? "ai.created_at DESC, ai.id DESC" : `ai.deleted_at DESC NULLS LAST,
         ae.event_order ASC NULLS LAST,
         COALESCE(ae.event_start_at, ae.event_end_at, ai.created_at) ASC,
-        ai.created_at ASC
+        ai.created_at ASC, ai.id ASC`}
       LIMIT $1 OFFSET $2
     `,
     schoolYearId ? [limit, offset, schoolYearId] : [limit, offset],
@@ -9308,7 +9316,7 @@ export async function repairFinalResultConsistency(
   });
 }
 
-type AttendanceFinalResultsFilter = {
+type AttendanceFinalResultsFilter = ResultPageOptions & {
   schoolYearId?: string;
   importId?: string;
   studentId?: string;
@@ -10697,6 +10705,7 @@ export async function listAttendanceFinalResults(
     ) AS event_details_page`;
   }
 
+  addResultSearch(clauses, params, options.search, `afr.student_id`, `afr.name`);
   params.push(options.limit ?? 100);
   const limitPosition = params.length;
 
@@ -10901,7 +10910,7 @@ export async function listAttendanceFinalResults(
     : "";
 
   const runQuery = client ? client.query.bind(client) : query;
-  const result = await runQuery<AttendanceFinalResultRecord>(
+  const result = await runQuery<AttendanceFinalResultRecord & { __page_total?: string }>(
     `
       ${rosterCteSql}
       SELECT
@@ -10917,28 +10926,31 @@ export async function listAttendanceFinalResults(
         ae.event_end_at
         ${missedEventsSelectSql}
         ${eventDetailsSelectSql}
-        ${detailPageSelect}
+        ${detailPageSelect}${options.onTotal ? ", COUNT(*) OVER() AS __page_total" : ""}
       FROM attendance_final_results afr
       LEFT JOIN attendance_imports ai ON ai.id = afr.import_id AND ai.deleted_at IS NULL
       LEFT JOIN attendance_events ae ON ae.id = ai.event_id
       ${missedEventsJoinSql}
       ${eventDetailsJoinSql}
       ${clauses.length ? `WHERE ${clauses.join(" AND ")}` : ""}
-      ORDER BY
-        ae.event_order ASC NULLS LAST,
+      ORDER BY ${resultSort(options, { student_id: `afr.student_id`, name: `afr.name`, college: `afr.college`, total_absences: `afr.total_absences`, updated_at: `afr.updated_at`, scanned_at: `afr.latest_scanned_at` }, `ae.event_order ASC NULLS LAST,
         COALESCE(ae.event_start_at, ae.event_end_at, afr.latest_scanned_at, afr.created_at) ASC,
-        afr.student_id ASC
+        afr.student_id ASC`, "afr.id")}
       LIMIT $${limitPosition} OFFSET $${offsetPosition}
     `,
     params,
   );
 
-  return result.rows;
+  if (options.onTotal && !result.rows.length && options.offset) {
+    await listAttendanceFinalResults({ ...options, limit: 1, offset: 0 }, client);
+    return [];
+  }
+  return resultPageRows(result.rows, options);
 }
 
 export async function listManualAttendanceRecords(
   options: AttendanceFinalResultsFilter & { eventId?: string; excludeUnresolved?: boolean } = {},
-) {
+): Promise<ManualAttendanceRecord[]> {
   const clauses: string[] = [];
   const params: unknown[] = [];
 
@@ -10965,29 +10977,33 @@ export async function listManualAttendanceRecords(
     clauses.push(`mar.event_id = $${params.length}`);
   }
 
+  addResultSearch(clauses, params, options.search, `mar.student_id`, `mar.name`);
   params.push(options.limit ?? 100);
   const limitPosition = params.length;
 
   params.push(options.offset ?? 0);
   const offsetPosition = params.length;
 
-  const result = await query<ManualAttendanceRecord>(
+  const result = await query<ManualAttendanceRecord & { __page_total?: string }>(
     `
-      SELECT ${getManualRecordSelectSql()}
+      SELECT ${getManualRecordSelectSql()}${options.onTotal ? ", COUNT(*) OVER() AS __page_total" : ""}
       FROM manual_attendance_records mar
       LEFT JOIN attendance_events ae ON ae.id = mar.event_id
       ${clauses.length ? `WHERE ${clauses.join(" AND ")}` : ""}
-      ORDER BY
-        ae.event_order ASC NULLS LAST,
+      ORDER BY ${resultSort(options, { student_id: `mar.student_id`, name: `mar.name`, college: `mar.college`, no_of_absences: `mar.no_of_absences`, updated_at: `mar.updated_at`, scanned_at: `mar.scanned_at` }, `ae.event_order ASC NULLS LAST,
         COALESCE(ae.event_start_at, ae.event_end_at, mar.scanned_at, mar.created_at) ASC,
         COALESCE(mar.scanned_at, mar.created_at) ASC,
-        mar.created_at ASC
+        mar.created_at ASC`, "mar.id")}
       LIMIT $${limitPosition} OFFSET $${offsetPosition}
     `,
     params,
   );
 
-  return result.rows;
+  if (options.onTotal && !result.rows.length && options.offset) {
+    await listManualAttendanceRecords({ ...options, limit: 1, offset: 0 });
+    return [];
+  }
+  return resultPageRows(result.rows, options);
 }
 
 export async function deleteManualAttendanceRecordsByIds(

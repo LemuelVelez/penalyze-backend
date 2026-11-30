@@ -1,4 +1,5 @@
 import { normalizeAttendanceStudentKey } from "./masterlist-normalize";
+import { addResultSearch, resultSort, resultPageRows, type ResultPageOptions } from "../lib/result-page";
 import {
   AttendanceRecord,
   FineRecord,
@@ -655,7 +656,8 @@ export async function getFineSummary(schoolYearId?: string) {
   return { total: Number(result.rows[0]?.count ?? 0) };
 }
 
-type ListPenaltyResultsOptions = {
+type ListPenaltyResultsOptions = ResultPageOptions & {
+  college?: string;
   schoolYearId?: string;
   studentId?: string;
   limit?: number;
@@ -681,7 +683,7 @@ function getCalculationScopeKey(importIds: string[]) {
 
 export async function listPenaltyResults(
   options: ListPenaltyResultsOptions = {},
-) {
+): Promise<PenaltyResultRecord[]> {
   const clauses: string[] = [
     `EXISTS (
       SELECT 1
@@ -708,13 +710,18 @@ export async function listPenaltyResults(
     clauses.push(/^tc-\d{2}-[a-z]-\d{5}$/.test(normalizeAttendanceStudentKey(options.studentId)) ? `public.masterlist_student_number_key(pr.student_id) = public.masterlist_student_number_key($${params.length}::text)` : `LOWER(TRIM(pr.student_id)) = LOWER(TRIM($${params.length}))`);
   }
 
+  addResultSearch(clauses, params, options.search, `pr.student_id`, `pr.name`);
+  if (options.college) {
+    params.push(options.college);
+    clauses.push(`LOWER(TRIM(COALESCE(NULLIF(TRIM(afr.college), ''), NULLIF(TRIM(mar.college), ''), NULLIF(TRIM(scope_student.college), ''), ''))) = LOWER(TRIM($${params.length}))`);
+  }
   params.push(options.limit ?? 5000);
   const limitPosition = params.length;
 
   params.push(options.offset ?? 0);
   const offsetPosition = params.length;
 
-  const result = await query<PenaltyResultRecord>(
+  const result = await query<PenaltyResultRecord & { __page_total?: string }>(
     `
       SELECT
         pr.*,
@@ -732,7 +739,7 @@ export async function listPenaltyResults(
         ) AS program,
         manual_event.event_order AS event_order,
         COALESCE(manual_event.event_start_at, afr.latest_scanned_at) AS event_start_at,
-        COALESCE(manual_event.event_end_at, afr.latest_scanned_at) AS event_end_at
+        COALESCE(manual_event.event_end_at, afr.latest_scanned_at) AS event_end_at${options.onTotal ? ", COUNT(*) OVER() AS __page_total" : ""}
       FROM penalty_results pr
       LEFT JOIN penalty_result_adjustments adj ON adj.id = pr.adjustment_id AND adj.revoked_at IS NULL
       LEFT JOIN attendance_final_results afr
@@ -749,8 +756,7 @@ export async function listPenaltyResults(
         LIMIT 1
       ) scope_student ON TRUE
       ${clauses.length ? `WHERE ${clauses.join(" AND ")}` : ""}
-      ORDER BY
-        manual_event.event_order ASC NULLS LAST,
+      ORDER BY ${resultSort(options, { student_id: `pr.student_id`, name: `pr.name`, college: `COALESCE(NULLIF(TRIM(afr.college), ''), NULLIF(TRIM(mar.college), ''), NULLIF(TRIM(scope_student.college), ''))`, no_of_absences: `pr.no_of_absences`, updated_at: `pr.updated_at`, status: `pr.status` }, `manual_event.event_order ASC NULLS LAST,
         COALESCE(
           manual_event.event_start_at,
           manual_event.event_end_at,
@@ -758,13 +764,17 @@ export async function listPenaltyResults(
           pr.updated_at,
           pr.created_at
         ) ASC,
-        pr.student_id ASC
+        pr.student_id ASC`, "pr.id")}
       LIMIT $${limitPosition} OFFSET $${offsetPosition}
     `,
     params,
   );
 
-  return result.rows;
+  if (options.onTotal && !result.rows.length && options.offset) {
+    await listPenaltyResults({ ...options, limit: 1, offset: 0 });
+    return [];
+  }
+  return resultPageRows(result.rows, options);
 }
 
 

@@ -1121,7 +1121,8 @@ export async function dashboardOverview(
 
 export async function index(req: Request, res: Response, next: NextFunction) {
   try {
-    const limit = Math.min(200, toPositiveInt(req.query.limit, 100));
+    let total = 0;
+    const limit = Math.max(1, Math.min(200, toPositiveInt(req.query.limit, 50)));
     const offset = toPositiveInt(req.query.offset, 0);
     const studentId = req.query.studentId
       ? String(req.query.studentId).trim()
@@ -1152,9 +1153,14 @@ export async function index(req: Request, res: Response, next: NextFunction) {
       schoolYearId,
       importIds,
       zeroAttendanceOnly,
+      false,
+      { search: typeof req.query.search === "string" ? req.query.search : undefined,
+      sort: typeof req.query.sort === "string" ? req.query.sort : undefined,
+      order: typeof req.query.order === "string" ? req.query.order : undefined,
+      onTotal: (value: number) => { total = value; }, },
     );
 
-    res.json({ data: records });
+    res.json({ data: records, total });
   } catch (error) {
     next(error);
   }
@@ -1184,7 +1190,8 @@ export async function finalResults(
   next: NextFunction,
 ) {
   try {
-    const limit = Math.min(200, toPositiveInt(req.query.limit, 100));
+    let total = 0;
+    const limit = Math.max(1, Math.min(200, toPositiveInt(req.query.limit, 50)));
     const offset = toPositiveInt(req.query.offset, 0);
     const eventDetailsCursor = typeof req.query.eventDetailsCursor === "string" ? req.query.eventDetailsCursor : undefined;
     if (eventDetailsCursor && !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(eventDetailsCursor)) {
@@ -1222,11 +1229,15 @@ export async function finalResults(
         String(req.query.consolidatedOnly ?? "")
           .trim()
           .toLowerCase() === "true",
+      search: typeof req.query.search === "string" ? req.query.search : undefined,
+      sort: typeof req.query.sort === "string" ? req.query.sort : undefined,
+      order: typeof req.query.order === "string" ? req.query.order : undefined,
+      onTotal: (value: number) => { total = value; },
       limit,
       offset,
     });
 
-    res.json({ data: records });
+    res.json({ data: records, total });
   } catch (error) {
     next(error);
   }
@@ -1477,7 +1488,8 @@ export async function manualRecords(
   next: NextFunction,
 ) {
   try {
-    const limit = Math.min(200, toPositiveInt(req.query.limit, 100));
+    let total = 0;
+    const limit = Math.max(1, Math.min(200, toPositiveInt(req.query.limit, 50)));
     const offset = toPositiveInt(req.query.offset, 0);
     const records = await listManualAttendanceRecords({
       schoolYearId: req.query.schoolYearId
@@ -1488,14 +1500,29 @@ export async function manualRecords(
         ? String(req.query.studentId).trim()
         : undefined,
       college: req.query.college ? String(req.query.college).trim() : undefined,
+      search: typeof req.query.search === "string" ? req.query.search : undefined,
+      sort: typeof req.query.sort === "string" ? req.query.sort : undefined,
+      order: typeof req.query.order === "string" ? req.query.order : undefined,
+      onTotal: (value: number) => { total = value; },
       limit,
       offset,
     });
 
-    res.json({ data: records });
+    res.json({ data: records, total });
   } catch (error) {
     next(error);
   }
+}
+
+export async function importNames(req: Request, res: Response, next: NextFunction) {
+  try {
+    const schoolYearId = typeof req.query.schoolYearId === "string" ? req.query.schoolYearId.trim() : undefined;
+    const result = await pool.query<{ file_name: string }>(
+      `SELECT DISTINCT file_name FROM attendance_imports WHERE status = 'saved' AND deleted_at IS NULL${schoolYearId ? " AND school_year_id = $1" : ""} ORDER BY file_name`,
+      schoolYearId ? [schoolYearId] : [],
+    );
+    res.json({ data: result.rows.map(row => row.file_name) });
+  } catch (error) { next(error); }
 }
 
 export async function imports(req: Request, res: Response, next: NextFunction) {
@@ -1512,6 +1539,7 @@ export async function imports(req: Request, res: Response, next: NextFunction) {
       offset,
       schoolYearId,
       includeDeleted,
+      req.query.recentSavedOnly === "true",
     );
 
     res.json({ data: records });

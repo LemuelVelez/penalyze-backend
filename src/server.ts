@@ -66,6 +66,7 @@ import {
   finalResults as attendanceFinalResults,
   resultsVersion as attendanceResultsVersion,
   imports as attendanceImports,
+  importNames as attendanceImportNames,
   importDeleteImpact as attendanceImportDeleteImpact,
   index as attendanceIndex,
   manualRecords as attendanceManualRecords,
@@ -461,6 +462,7 @@ app.delete(
   "/api/attendance/imports/:importId/purge",
   requireAuth, requireAdmin, purgeAttendanceImport,
 );
+app.get("/api/attendance/imports/names", requireAuth, requireAdmin, attendanceImportNames);
 app.get("/api/attendance/imports/:importId", requireAuth, requireAdmin, showImport);
 app.delete(
   "/api/attendance/imports/:importId",

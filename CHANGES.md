@@ -1,3 +1,73 @@
+# Penalyze — Phase 6 checkpoint (partial)
+
+**Overall status: 50% complete (5 of 10 phases Done).** Resume at Phase 6, sub-step 3: convert Attendance, Fines, History and Manual Attendance to current-page server loading. The uploaded baseline already completed Phases 1–5; those implementations remain in place. This increment does not complete Phase 6. No tests, builds, npm, tsc, vite, linters or verification passes were run.
+
+## Phase report
+
+| Phase | Status | Key files / remaining work |
+|---|---|---|
+| 1 | Done (baseline) | attendance.service.ts, attendance-maintenance.service.ts, masterlist.service.ts; stale stages removed |
+| 2 | Done (baseline) | attendance.service.ts; event/year caches and automatic recovery |
+| 3 | Done (baseline) | Calculate stub deleted; read-only custom preview retained |
+| 4 | Done (baseline) | 056_penalty_result_adjustments.sql; source-only profile edits and penalty adjustments |
+| 5 | Done (baseline) | attendance.service.ts, attendance-maintenance.service.ts; scoped processing |
+| 6 | Partial | BE attendance.service.ts, fines.service.ts, attendance.controller.ts, fines.controller.ts, server.ts, lib/result-page.ts; FE api/attendance.ts, api/fines.ts, pages/main/attendance.tsx, fines.tsx, history.tsx. Server paging contract, import names and FE page API functions implemented. Four frontend current-page/lazy loading conversions remain. |
+| 7 | Not done | Results-version hook, school-year/penalty caches, polling, job filters, progress delays, optional masterlist count |
+| 8 | Not done | 057 staging migration, staging save path, grouped counts, masterlist normalization cache |
+| 9 | Not done | Centralized admin Maintenance page and relocation of recovery buttons |
+| 10 | Not done | Dead-code cleanup, schema table-role documentation, final report |
+
+## Endpoints
+
+Added in this increment:
+- GET /api/attendance/imports/names?schoolYearId= (authenticated admin; non-deleted saved filenames).
+
+Changed in this increment (existing paths, additive `{ data, total }` contract):
+- GET /api/attendance
+- GET /api/attendance/final-results
+- GET /api/attendance/manual-records
+- GET /api/fines/penalty-results
+- GET /api/attendance/imports (optional recentSavedOnly, existing default retained).
+
+Removed in this increment: none. Baseline already removed DELETE /api/attendance/final-results and /:id; PUT/PATCH and DELETE /api/fines/penalty-results/:id; DELETE /api/fines/penalty-results. Baseline already added the penalty adjustment POST/DELETE routes.
+
+## Migrations and deleted files
+
+No new migrations or file deletions in this increment. Existing migrations 055 and 056 retained; 057 remains outstanding. The Calculate stub was already absent from the uploaded baseline.
+
+## Decisions and limitations
+
+- Implemented opt-in totals at the service layer with COUNT(*) OVER() and a fallback first-page query only when a nonzero offset produces no rows. Existing array-returning service signatures and unbounded internal callers are retained. The HTTP endpoints default to 50 rows, with a 1–200 limit and stable ID tie-breakers. Only whitelisted SQL sort expressions are used. Unknown sorts use existing event order. Search escapes LIKE wildcards and backslashes; records search uses the same displayed student ID/name expressions as the list projection. Penalty college filtering matches its existing resolved college expression.
+- New frontend page APIs return `{ rows, total }` with AbortSignal support; existing array APIs remain available to the current callers. The old penalty-list wrapper is capped at 200 per request and its loop adjusts the page count to preserve the former maximum number of records (including the student fines caller). This prevents the new server cap from silently dropping subsequent pages while UI conversion is pending. No changes to the public student portal.
+- Duplicate filename lookup remains global, matching the prior behavior; the new endpoint optionally accepts a school year. Recent uploads now request one bounded page of saved uploads ordered by upload time; the existing import listing default sort remains unchanged for other callers.
+- The UI conversion is unfinished. Existing client filters, totals, reports and manual student grouping are retained rather than silently changing their meaning to a single page. Phase 6 still needs server-side page state/debounced searches/abort cleanup/sorting across all four pages, lazy History/manual tab loading, and removal of unused full-list functions once their last callers are replaced. Date range filters, complete report output and group-wide deletion semantics must be preserved when converting. Phases 7–10 remain outstanding.
+- Delivery follows the final instruction: one changed-files-only ZIP with the original project folder names. The full-tree checkpoint archives are generated locally for continuation, but not attached. The code is untested by request; do not treat this checkpoint as a completed or validated release.
+
+## Files modified in this increment
+
+### penalyze
+
+- `CHANGES.md`
+- `src/api/attendance.ts`
+- `src/api/fines.ts`
+- `src/pages/main/attendance.tsx`
+- `src/pages/main/fines.tsx`
+- `src/pages/main/history.tsx`
+
+### penalyze-backend
+
+- `CHANGES.md`
+- `src/controller/attendance.controller.ts`
+- `src/controller/fines.controller.ts`
+- `src/lib/result-page.ts`
+- `src/server.ts`
+- `src/services/attendance.service.ts`
+- `src/services/fines.service.ts`
+
+---
+
+## Previous baseline report (retained for historical decisions)
+
 # Penalyze — phases 1–5 checkpoint
 
 **Overall status: 50% complete.** Continue at Phase 6, sub-step 1 (server pagination/filtering/sorting). This is an incremental implementation, not a validated or production-ready release. No tests, new tests, builds, npm, tsc, vite, linters or verification passes were run, as requested. Existing baseline changes were retained.

@@ -173,14 +173,20 @@ export async function fines(req: Request, res: Response, next: NextFunction) {
 
 export async function penaltyResults(req: Request, res: Response, next: NextFunction) {
   try {
+    let total = 0;
     const rows = await listPenaltyResults({
       schoolYearId: req.query.schoolYearId ? String(req.query.schoolYearId).trim() : undefined,
       studentId: req.query.studentId ? String(req.query.studentId).trim() : undefined,
-      limit: toPositiveInt(req.query.limit, 5000),
+      college: typeof req.query.college === "string" ? req.query.college : undefined,
+      search: typeof req.query.search === "string" ? req.query.search : undefined,
+      sort: typeof req.query.sort === "string" ? req.query.sort : undefined,
+      order: typeof req.query.order === "string" ? req.query.order : undefined,
+      onTotal: (value: number) => { total = value; },
+      limit: Math.max(1, Math.min(200, toPositiveInt(req.query.limit, 50))),
       offset: toPositiveInt(req.query.offset, 0),
     });
 
-    res.json({ data: rows });
+    res.json({ data: rows, total });
   } catch (error) {
     next(error);
   }
