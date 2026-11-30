@@ -187,7 +187,11 @@ export async function applyMasterlistReconciliation(client: PoolClient, schoolYe
 }
 
 const scopedTables = ["attendance_records", "manual_attendance_records", "attendance_requests", "attendance_final_results", "penalty_results", "fines"] as const;
-const profileTables = scopedTables.slice(0, 5);
+// Only tables with physical year_level, program and college columns.
+// penalty_results and fines carry identity and penalty data, not full profiles.
+const profileTables: readonly string[] = [
+  "attendance_records", "manual_attendance_records", "attendance_requests", "attendance_final_results",
+];
 
 // Canonical rows may be skipped only in non-source tables.
 const skipsCanonicalRows = (table: string) => table !== "attendance_records" && table !== "manual_attendance_records";
