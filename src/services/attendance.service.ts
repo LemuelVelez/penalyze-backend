@@ -3746,6 +3746,7 @@ export async function previewAttendanceFiles(
   tolerateInvalidFiles = false,
   requestedSchoolYearId?: string,
   reconcilePreview = true,
+  masterlistCache: MasterlistCache = new Map(),
 ): Promise<AttendancePreviewResult[]> {
   const selectedColleges = Array.isArray(college) ? college : files.map(() => college);
   const previews = await Promise.all(files.map(async (file, index) => {
@@ -3772,7 +3773,7 @@ export async function previewAttendanceFiles(
   if (reconcilePreview) {
     const client = await pool.connect();
     try {
-      const cache: MasterlistCache = new Map();
+      const cache = masterlistCache;
       for (const [index, preview] of previews.entries()) {
         if (preview.previewError) continue;
         // Workbook metadata identifies the term; the selected year is a fallback.

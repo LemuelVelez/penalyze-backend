@@ -1,5 +1,11 @@
 # Attendance Discrepancy Resolver + redundant processing removal
 
+## Follow-up changes in this overlay
+- Follow-up against the supplied archive: `src/services/attendance-discrepancy.service.ts`, `src/services/masterlist.service.ts` and `src/services/attendance.service.ts` changed. The supplied archive already contained migration 057, the review table model, endpoint registration, controller and audit labels; those unchanged files are intentionally not included in this overlay. No new endpoints or migration numbers are introduced by this follow-up.
+- Duplicate exact-group requests are skipped; conflicting targets for the same normalized group are rejected before writing. ID-owner conflicts recommend only an actual name match and remain excluded from bulk fixing. Shared-ID groups require different known resolved targets across different original names; unmatched raw IDs do not qualify. Group order is stable for paging, and file scanning reuses the same request-local masterlist cache as preview.
+- Source-linked fines move only through their exact attendance record IDs. Detached fines and penalty rows are matched by original ID and original name, not by a previously assigned student's ID, to avoid moving unrelated financial records. Paid/waived target precedence remains unchanged. Detached records lacking original identity provenance cannot safely be attributed to a previously assigned student; those records are left in place.
+- The supplied import code already removed the global reconcile and duplicate post-reconcile reads. The remaining `listRecordsByIds` query produces the existing enriched saved-record response (event metadata and effective student fields); it is retained to preserve that response. Existing scoped maintenance, zero-record event-change gating and shared count helper remain in place.
+
 Separate increment; Phase 6–10 roadmap below is unchanged. No tests, builds, npm, tsc, vite, linters or verification passes were run, as requested.
 
 ## Scope

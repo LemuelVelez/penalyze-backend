@@ -1310,7 +1310,7 @@ export async function reassignStudentAttendanceWithClient(client: PoolClient,inp
     }
     if (options.requireSource && !recordsUpdated) return {studentNumber:master.student_number,name:master.full_name,recordsUpdated,studentIds:[] as string[]};
     const oldKeys = [...new Set([...previousKeys].map(normalizeStudentNumberKey))];
-    const sameNameIds = async (table: string, keys: string[]) => (await client.query<{id:string;name:string}>(`SELECT id,name FROM ${table} WHERE school_year_id=$1 AND public.masterlist_student_number_key(student_id)=ANY($2::text[]) FOR UPDATE`,[schoolYearId,keys])).rows.filter(r=>previousNames.has(normalizeNameKey(r.name))).map(r=>r.id);
+    const sameNameIds = async (table: string, keys: string[]) => (await client.query<{id:string;name:string}>(`SELECT id,name FROM ${table} WHERE school_year_id=$1 AND public.masterlist_student_number_key(student_id)=ANY($2::text[]) ${table === "fines" ? "AND attendance_record_id IS NULL" : ""} FOR UPDATE`,[schoolYearId,keys])).rows.filter(r=>previousNames.has(normalizeNameKey(r.name))).map(r=>r.id);
     const requests = await sameNameIds("attendance_requests",[normalizeStudentNumberKey(originalStudentId)]);
     await client.query("UPDATE attendance_requests SET student_id=$2,name=$3,year_level=$4,program=$5,college=$6,updated_at=NOW() WHERE id=ANY($1::uuid[])",[requests,master.student_number,master.full_name,master.year_level,master.program,master.college]);
     let derivedDeleted = 0;
@@ -1319,9 +1319,9 @@ export async function reassignStudentAttendanceWithClient(client: PoolClient,inp
       const deleted = await client.query(`DELETE FROM ${table} WHERE id=ANY($1::uuid[])`,[ids]);
       derivedDeleted += deleted.rowCount ?? 0;
     }
-    const fineIds = await sameNameIds("fines",oldKeys);
+    const fineIds = await sameNameIds("fines",[normalizeStudentNumberKey(originalStudentId)]);
     await client.query("UPDATE fines SET student_id=$2,name=$3,updated_at=NOW() WHERE id=ANY($1::uuid[])",[fineIds,master.student_number,master.full_name]);
-    const penaltyIds = await sameNameIds("penalty_results",oldKeys);
+    const penaltyIds = await sameNameIds("penalty_results",[normalizeStudentNumberKey(originalStudentId)]);
     if (penaltyIds.length) {
       const ranked = `WITH ranked AS (SELECT id, ROW_NUMBER() OVER(ORDER BY CASE status WHEN 'paid' THEN 0 WHEN 'waived' THEN 1 ELSE 2 END,updated_at DESC,id DESC) AS rn FROM penalty_results WHERE school_year_id=$1 AND (id=ANY($2::uuid[]) OR public.masterlist_student_number_key(student_id)=public.masterlist_student_number_key($3)))`;
       await client.query(`${ranked} DELETE FROM penalty_results p USING ranked r WHERE p.id=r.id AND r.rn>1`,[schoolYearId,penaltyIds,master.student_number]);

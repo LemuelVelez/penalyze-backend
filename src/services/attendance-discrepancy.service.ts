@@ -18,6 +18,13 @@ type AffectedImport = {importId:string;fileName:string;collegeLabel:string|null;
 const key = (studentId:string,name:string) => JSON.stringify([normalizeStudentNumberKey(studentId),normalizeNameKey(name)]);
 const profileOf = (r:Source):Profile => ({studentId:r.original_id,name:r.original_name,college:r.original_college,program:r.original_program,yearLevel:r.original_year});
 const currentOf = (r:Source):Profile => ({studentId:r.student_id,name:r.name,college:r.college,program:r.program,yearLevel:r.year_level});
+// Two different original names must resolve to different known students.
+// A single inconsistent name group is not, by itself, a shared-ID issue.
+function hasDistinctResolvedNames(names:Map<string,Set<string>>) {
+  let nonempty=0;const targets=new Set<string>();
+  for(const values of names.values()){if(values.size)nonempty++;for(const target of values)targets.add(target);if(nonempty>=2&&targets.size>=2)return true;}
+  return false;
+}
 const blocked = new Set<Issue>(["ID_BELONGS_TO_OTHER","AMBIGUOUS_NAME","NOT_IN_MASTERLIST","INCONSISTENT_ASSIGNMENT","UNMATCHED_NAME"]);
 function suggestionFor(m:StudentMasterlistRecord,confidence:Confidence,reason:string):Suggestion {return {id:m.id,student_number:m.student_number,full_name:m.full_name,last_name:m.last_name,given_name:m.given_name,middle_initial:m.middle_initial,program:m.program,year_level:m.year_level,college:m.college,score:0,confidence,match_reasons:[reason]};}
 function detect(index:MasterIndex, original:Profile, current:Profile, statuses:(MasterlistStatus|null)[], assignments:Map<string,number>, extra:Issue[] = [], partial?:ReturnType<typeof buildPartialNameIndex>) {
@@ -41,13 +48,15 @@ function detect(index:MasterIndex, original:Profile, current:Profile, statuses:(
     if(values.has("unmatched") && owner)issues.add("CORRECT_ID_WRONG_NAME");
     if(isPlaceholderStudentNumber(original.studentId))issues.add("PLACEHOLDER_ID");
     if(resolution.reason?.startsWith("Ambiguous name"))issues.add("AMBIGUOUS_NAME");
-    const hasPartial=partial && nameTokens(normalizeNameKey(original.name)).some(token=>nameTokenSignatures(token).some(signature=>[...(partial.get(signature)??[])].some(m=>sharedNameTokenCount(normalizeNameKey(original.name),normalizeNameKey(`${m.last_name} ${m.given_name}`))>0)));
+    const nameKey=normalizeNameKey(original.name);
+    const sharesName=(m:StudentMasterlistRecord)=>sharedNameTokenCount(nameKey,normalizeNameKey(`${m.last_name} ${m.given_name}`))>0;
+    const hasPartial=[...candidates].some(sharesName)||!!partial&&nameTokens(nameKey).some(token=>nameTokenSignatures(token).some(signature=>[...(partial.get(signature)??[])].some(sharesName)));
     if(values.has("unmatched") && !owner && !resolution.master && !hasPartial && !issues.has("AMBIGUOUS_NAME"))issues.add("NOT_IN_MASTERLIST");
     if(values.has("unmatched") && !owner && !resolution.master && hasPartial && !issues.has("AMBIGUOUS_NAME"))issues.add("UNMATCHED_NAME");
     if(assignments.size>1)issues.add("INCONSISTENT_ASSIGNMENT");
     if(issues.has("WRONG_ID_NAME_MATCHED") || issues.has("PARTIAL_ID") || issues.has("ID_BELONGS_TO_OTHER") || issues.has("PLACEHOLDER_ID")){
-      recommended=assigned ?? resolution.master;
-      if(recommended && rank(recommended)>=3)confidence="high";
+      recommended=issues.has("ID_BELONGS_TO_OTHER") ? (resolution.master && rank(resolution.master)>0 ? resolution.master : undefined) : assigned ?? resolution.master;
+      if(recommended && rank(recommended)>=3 && resolution.master?.id===recommended.id)confidence="high";
       else if(recommended)confidence="medium";
     }
     if(issues.has("CORRECT_ID_WRONG_NAME") && !issues.has("ID_BELONGS_TO_OTHER") && owner){
@@ -86,19 +95,20 @@ async function collect(client:PoolClient,schoolYearId:string,index:MasterIndex){
   const reviewMap=new Map(reviews.map(r=>[JSON.stringify([r.original_student_key,r.original_name_key]),r]));
   const partial=buildPartialNameIndex(index);
   const groups=new Map<string,Source[]>(), names=new Map<string,Set<string>>(), ids=new Map<string,Map<string,Set<string>>>();
-  for(const row of source){const k=key(row.original_id,row.original_name),id=normalizeStudentNumberKey(row.original_id),name=normalizeNameKey(row.original_name);const group=groups.get(k)??[];group.push(row);groups.set(k,group);const nameIds=names.get(name)??new Set<string>();nameIds.add(id);names.set(name,nameIds);const idNames=ids.get(id)??new Map<string,Set<string>>();const targets=idNames.get(name)??new Set<string>();const resolved=resolveMasterlistProfile(index,profileOf(row)).master;targets.add(normalizeStudentNumberKey(resolved?.student_number??row.student_id));idNames.set(name,targets);ids.set(id,idNames);}
+  const resolutions=new Map<string,ReturnType<typeof resolveMasterlistProfile>>();
+  for(const row of source){const k=key(row.original_id,row.original_name),id=normalizeStudentNumberKey(row.original_id),name=normalizeNameKey(row.original_name);const group=groups.get(k)??[];group.push(row);groups.set(k,group);const nameIds=names.get(name)??new Set<string>();nameIds.add(id);names.set(name,nameIds);const idNames=ids.get(id)??new Map<string,Set<string>>();const targets=idNames.get(name)??new Set<string>();const profile={...profileOf(row),reconciledStudentNumber:row.reconciled??undefined};const profileKey=JSON.stringify(profile);let resolution=resolutions.get(profileKey);if(!resolution){resolution=resolveMasterlistProfile(index,profile);resolutions.set(profileKey,resolution);}if(resolution.master)targets.add(normalizeStudentNumberKey(resolution.master.student_number));idNames.set(name,targets);ids.set(id,idNames);}
   return [...groups].map(([k,records])=>{
     const first=records[0],original=profileOf(first),current=currentOf(first),statuses=[...new Set(records.map(r=>r.masterlist_status))],assignments=new Map<string,number>();
     const imports=new Map<string,AffectedImport>();
     for(const r of records){const id=normalizeStudentNumberKey(r.student_id);assignments.set(id,(assignments.get(id)??0)+1);if(r.import_id){const entry=imports.get(r.import_id)??{importId:r.import_id,fileName:r.file_name??"",collegeLabel:r.college_label,eventName:r.event_name,eventDate:r.event_date,recordCount:0};entry.recordCount++;imports.set(r.import_id,entry);}}
     const extra:Issue[]=[];const idNames=ids.get(normalizeStudentNumberKey(original.studentId));
-    if(idNames&&idNames.size>=2&&(!index.rows.length||new Set([...idNames.values()].flatMap(x=>[...x])).size>=2))extra.push("SHARED_ID_MULTIPLE_NAMES");
+    if(idNames&&idNames.size>=2&&(!index.rows.length||hasDistinctResolvedNames(idNames)))extra.push("SHARED_ID_MULTIPLE_NAMES");
     if(!index.rows.length&&(names.get(normalizeNameKey(original.name))?.size??0)>1)extra.push("SHARED_NAME_MULTIPLE_IDS");
     const detected=detect(index,original,current,statuses,assignments,extra,partial),review=reviewMap.get(k);
     if(records.some(r=>r.reopened)&&!detected.issues.length&&index.rows.length)detected.issues.push("UNMATCHED_NAME");
     const resolved=!!review||records.every(r=>r.masterlist_status==="matched_by_id"&&!!r.reconciled&&!r.reopened);
     return {key:k,schoolYearId,original,current,masterlistStatuses:statuses,recordCount:records.length,uploadedCount:records.filter(r=>!r.manual).length,manualCount:records.filter(r=>r.manual).length,imports:[...imports.values()],...detected,reviewStatus:resolved?"resolved" as const:"open" as const,decision:review?.decision??null,note:review?.note??null};
-  }).filter(r=>r.issues.length>0||r.decision);
+  }).filter(r=>r.issues.length>0||r.decision).sort((a,b)=>a.key.localeCompare(b.key));
 }
 type Group = Awaited<ReturnType<typeof collect>>[number];
 function eligible(g:Group){return g.reviewStatus==="open"&&g.recommendationConfidence==="high"&&!!g.recommendedStudentNumber&&!g.issues.some(i=>blocked.has(i))&&g.issues.some(i=>["WRONG_ID_NAME_MATCHED","PARTIAL_ID","CORRECT_ID_WRONG_NAME","PLACEHOLDER_ID"].includes(i));}
@@ -106,7 +116,7 @@ function filtered(rows:Group[],f:Filters){const search=f.search?.trim().toLowerC
 export async function listAttendanceDiscrepancies(f:Filters){const client=await pool.connect();try{await assertMasterlistReassignmentReady(client,f.schoolYearId);const index=await loadMasterlist(client,f.schoolYearId);const groups=await collect(client,f.schoolYearId,index),open=groups.filter(g=>g.reviewStatus==="open");const byIssue:Record<string,number>={},imports=new Map<string,{importId:string;fileName:string;eventName:string|null;openCount:number}>();for(const g of groups){for(const i of g.issues)if(g.reviewStatus==="open")byIssue[i]=(byIssue[i]??0)+1;for(const i of g.imports){const v=imports.get(i.importId)??{importId:i.importId,fileName:i.fileName,eventName:i.eventName,openCount:0};if(g.reviewStatus==="open")v.openCount++;imports.set(i.importId,v);}}const result=filtered(groups,{...f,status:f.status??"open"});const partial=buildPartialNameIndex(index);return {hasMasterlist:!!index.rows.length,summary:{byIssue,open:open.length,resolved:groups.length-open.length,highConfidence:open.filter(eligible).length},imports:[...imports.values()],total:result.length,rows:result.slice(f.offset??0,(f.offset??0)+(f.limit??50)).map(g=>({...g,suggestions:suggestions(index,g.original,g,partial)}))};}finally{client.release();}}
 type Item=Omit<ReassignStudentInput,"schoolYearId">;
 async function storeReview(client:PoolClient,schoolYearId:string,item:Omit<Item,"studentNumber">,decision:"confirmed"|"ignored",target:string|null,note:string|null,actor?:string){await client.query(`INSERT INTO attendance_discrepancy_reviews(school_year_id,original_student_key,original_name_key,decision,target_student_number,note,reviewed_by) VALUES($1,$2,$3,$4,$5,$6,$7) ON CONFLICT(school_year_id,original_student_key,original_name_key) DO UPDATE SET decision=EXCLUDED.decision,target_student_number=EXCLUDED.target_student_number,note=EXCLUDED.note,reviewed_by=EXCLUDED.reviewed_by,reviewed_at=now()`,[schoolYearId,normalizeStudentNumberKey(item.originalStudentId),normalizeNameKey(item.originalName),decision,target,note,actor??null]);}
-async function apply(client:PoolClient,schoolYearId:string,items:Item[],index:MasterIndex,actor?:string){const studentIds=new Set<string>();const skipped:Array<Item&{reason:string}>=[];let resolved=0,recordsUpdated=0;for(const i of items){if(!index.ids.has(normalizeStudentNumberKey(i.studentNumber)))throw bad(`${i.studentNumber} is not in this school year's masterlist.`);}for(const item of items){const r=await reassignStudentAttendanceWithClient(client,{schoolYearId,...item},{index,requireSource:true});if(!r.recordsUpdated){skipped.push({...item,reason:"No matching saved records."});continue;}await storeReview(client,schoolYearId,item,"confirmed",r.studentNumber,null,actor);resolved++;recordsUpdated+=r.recordsUpdated;for(const id of r.studentIds)studentIds.add(id);}if(studentIds.size){await syncAbsencesForStudents(client,[...studentIds],schoolYearId,true,true);await processAttendanceChangeWithClient(client,{schoolYearIds:[schoolYearId],studentIds:[...studentIds],reason:"discrepancy_resolution"});}return {resolved,skipped,recordsUpdated};}
+async function apply(client:PoolClient,schoolYearId:string,items:Item[],index:MasterIndex,actor?:string){const studentIds=new Set<string>();const skipped:Array<Item&{reason:string}>=[];let resolved=0,recordsUpdated=0;const unique=new Map<string,Item>();for(const i of items){if(!index.ids.has(normalizeStudentNumberKey(i.studentNumber)))throw bad(`${i.studentNumber} is not in this school year's masterlist.`);const k=key(i.originalStudentId,i.originalName),prior=unique.get(k);if(prior&&normalizeStudentNumberKey(prior.studentNumber)!==normalizeStudentNumberKey(i.studentNumber))throw bad("Conflicting targets for the same original ID and name.");if(prior){skipped.push({...i,reason:"Duplicate identity in this batch."});continue;}unique.set(k,i);}for(const item of unique.values()){const r=await reassignStudentAttendanceWithClient(client,{schoolYearId,...item},{index,requireSource:true});if(!r.recordsUpdated){skipped.push({...item,reason:"No matching saved records."});continue;}await storeReview(client,schoolYearId,item,"confirmed",r.studentNumber,null,actor);resolved++;recordsUpdated+=r.recordsUpdated;for(const id of r.studentIds)studentIds.add(id);}if(studentIds.size){await syncAbsencesForStudents(client,[...studentIds],schoolYearId,true,true);await processAttendanceChangeWithClient(client,{schoolYearIds:[schoolYearId],studentIds:[...studentIds],reason:"discrepancy_resolution"});}return {resolved,skipped,recordsUpdated};}
 export async function resolveAttendanceDiscrepancies(schoolYearId:string,items:Item[],actor?:string){return withTransaction(async client=>{await lockAttendanceAbsenceSync(client);await assertMasterlistReassignmentReady(client,schoolYearId);return apply(client,schoolYearId,items,await loadMasterlist(client,schoolYearId),actor);});}
 export async function resolveRecommended(f:Filters,dryRun:boolean,actor?:string){return withTransaction(async client=>{await lockAttendanceAbsenceSync(client);await assertMasterlistReassignmentReady(client,f.schoolYearId);const index=await loadMasterlist(client,f.schoolYearId);const plan=filtered(await collect(client,f.schoolYearId,index),{...f,status:"open"}).filter(eligible).map(g=>({originalStudentId:g.original.studentId,originalName:g.original.name,studentNumber:g.recommendedStudentNumber!,recordCount:g.recordCount}));if(dryRun)return {plan,remaining:plan.length};const result=await apply(client,f.schoolYearId,plan.slice(0,200),index,actor);return {...result,remaining:Math.max(0,plan.length-200)};});}
 export async function reviewDiscrepancy(schoolYearId:string,item:Omit<Item,"studentNumber">,decision:"confirmed"|"ignored"|"reopen",note:string,actor?:string){return withTransaction(async client=>{await lockAttendanceAbsenceSync(client);await assertMasterlistReassignmentReady(client,schoolYearId);if(decision==="reopen"){
@@ -118,26 +128,24 @@ export async function reviewDiscrepancy(schoolYearId:string,item:Omit<Item,"stud
     }
     await client.query("DELETE FROM attendance_discrepancy_reviews WHERE school_year_id=$1 AND original_student_key=$2 AND original_name_key=$3",[schoolYearId,normalizeStudentNumberKey(item.originalStudentId),normalizeNameKey(item.originalName)]);return {ok:true};}const index=await loadMasterlist(client,schoolYearId);const group=(await collect(client,schoolYearId,index)).find(g=>g.key===key(item.originalStudentId,item.originalName));if(!group)throw bad("No matching saved discrepancy.");if(!index.rows.length)throw bad("No masterlist is available for this term.");if(decision==="ignored"){if(note.trim().length<3)throw bad("An ignore note of at least 3 characters is required.");await storeReview(client,schoolYearId,item,decision,null,note.trim(),actor);return {ok:true};}if(group.issues.includes("INCONSISTENT_ASSIGNMENT"))throw bad("Choose a student for this inconsistent assignment.");return apply(client,schoolYearId,[{...item,studentNumber:group.current.studentId}],index,actor);});}
 export async function scanAttendanceDiscrepancyFiles(files:UploadedAttendanceFile[],college:string,schoolYearId:string){
-  const previews=await previewAttendanceFiles(files,college,undefined,true,schoolYearId);
   const client=await pool.connect();
-  try{
-    await assertMasterlistReassignmentReady(client,schoolYearId);
-    const index=await loadMasterlist(client,schoolYearId),partial=buildPartialNameIndex(index);
+  const index=await (async()=>{try{await assertMasterlistReassignmentReady(client,schoolYearId);return await loadMasterlist(client,schoolYearId);}finally{client.release();}})();
+  const partial=buildPartialNameIndex(index);
+  const previews=await previewAttendanceFiles(files,college,undefined,true,schoolYearId,true,new Map([[schoolYearId,index]]));
     const idNames=new Map<string,Map<string,Set<string>>>(),nameIds=new Map<string,Set<string>>(),assignments=new Map<string,Map<string,number>>();
     for(const p of previews)for(const r of p.rows){
       const original=r.masterlist_original??r,id=normalizeStudentNumberKey(original.studentId),name=normalizeNameKey(original.name),target=normalizeStudentNumberKey(r.studentId),group=key(original.studentId,original.name);
-      const names=idNames.get(id)??new Map<string,Set<string>>(),targets=names.get(name)??new Set<string>();targets.add(target);names.set(name,targets);idNames.set(id,names);
+      const names=idNames.get(id)??new Map<string,Set<string>>(),targets=names.get(name)??new Set<string>();if(index.ids.has(target)&&r.masterlist_status!=="unmatched")targets.add(target);names.set(name,targets);idNames.set(id,names);
       const ids=nameIds.get(name)??new Set<string>();ids.add(id);nameIds.set(name,ids);
       const counts=assignments.get(group)??new Map<string,number>();counts.set(target,(counts.get(target)??0)+1);assignments.set(group,counts);
     }
     return previews.map(p=>({fileName:p.fileName,previewError:p.previewError,schoolYearId,rows:p.rows.flatMap(r=>{
       const original:Profile=r.masterlist_original??r,current:Profile=r,extra:Issue[]=[];
       const names=idNames.get(normalizeStudentNumberKey(original.studentId));
-      if(names&&names.size>=2&&(!index.rows.length||new Set([...names.values()].flatMap(v=>[...v])).size>=2))extra.push("SHARED_ID_MULTIPLE_NAMES");
+      if(names&&names.size>=2&&(!index.rows.length||hasDistinctResolvedNames(names)))extra.push("SHARED_ID_MULTIPLE_NAMES");
       if(!index.rows.length&&(nameIds.get(normalizeNameKey(original.name))?.size??0)>1)extra.push("SHARED_NAME_MULTIPLE_IDS");
       const d=detect(index,original,current,[r.masterlist_status??null],assignments.get(key(original.studentId,original.name))??new Map(),extra,partial);
       if(!d.issues.length)return [];
       return [{rowNumber:r.rowNumber,original,current,masterlist_status:r.masterlist_status,...d,suggestions:suggestions(index,original,d,partial)}];
     })}));
-  }finally{client.release();}
 }
