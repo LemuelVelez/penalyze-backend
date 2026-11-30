@@ -41,11 +41,7 @@ import {
 import {
   attendanceUpload,
   masterlistUpload,
-  calculationResults as attendanceCalculationResults,
-  calculationPendingSummary as attendanceCalculationPendingSummary,
-  calculationStatus as attendanceCalculationStatus,
   colleges as attendanceColleges,
-  deleteCalculationResultRows as deleteAttendanceCalculationResults,
   deleteEvent as deleteAttendanceEvent,
   deleteFinalResult as deleteAttendanceFinalResult,
   deleteFinalResults as deleteAttendanceFinalResults,
@@ -81,8 +77,7 @@ import {
   previewImport,
   previewCalculationResultRows as previewAttendanceCalculationResults,
   purgeImport as purgeAttendanceImport,
-  refreshCalculationResultRows as refreshAttendanceCalculationResults,
-  repairCalculationConsistencyRows as repairAttendanceCalculationConsistency,
+  repairFinalResultConsistencyRows as repairAttendanceFinalConsistency,
   refreshFinalResults as refreshAttendanceFinalResults,
   saveEvent as saveAttendanceEvent,
   saveEventExemptions as saveAttendanceEventExemptions,
@@ -249,7 +244,7 @@ const largeJson = express.json({ limit: "5mb" });
 const smallForm = express.urlencoded({ extended: false, limit: "100kb", parameterLimit: 80 });
 const largeRoutes = [
   /^\/api\/attendance\/bulk$/,
-  /^\/api\/attendance\/calculation-results\/(preview|refresh|repair-consistency)$/,
+  /^\/api\/attendance\/calculation-results\/preview$/,
   /^\/api\/attendance\/events\/merge$/,
   /^\/api\/attendance\/final-results\/[^/]+\/events\/batch\/progress$/,
   /^\/api\/school-years\/transfer$/,
@@ -442,30 +437,13 @@ app.post(
   "/api/attendance/final-results/refresh",
   requireAuth, requireAdmin, refreshAttendanceFinalResults,
 );
-app.get("/api/attendance/calculation-results", requireAuth, requireAdmin, attendanceCalculationResults);
-app.get(
-  "/api/attendance/calculation-results/pending-summary",
-  requireAuth, requireAdmin, attendanceCalculationPendingSummary,
-);
-app.post(
-  "/api/attendance/calculation-results/status",
-  requireAuth, requireAdmin, attendanceCalculationStatus,
-);
-app.delete(
-  "/api/attendance/calculation-results",
-  requireAuth, requireAdmin, deleteAttendanceCalculationResults,
-);
 app.post(
   "/api/attendance/calculation-results/preview",
   requireAuth, requireAdmin, previewAttendanceCalculationResults,
 );
 app.post(
-  "/api/attendance/calculation-results/refresh",
-  requireAuth, requireAdmin, refreshAttendanceCalculationResults,
-);
-app.post(
-  "/api/attendance/calculation-results/repair-consistency",
-  requireAuth, requireAdmin, repairAttendanceCalculationConsistency,
+  "/api/maintenance/repair-final-consistency",
+  requireAuth, requireAdmin, repairAttendanceFinalConsistency,
 );
 app.get("/api/attendance/manual-records", requireAuth, requireAdmin, attendanceManualRecords);
 app.delete("/api/attendance/manual-records", requireAuth, requireAdmin, deleteAttendanceManualRecords);
@@ -601,7 +579,7 @@ app.use((error: unknown, req: Request, res: Response, next: NextFunction) => {
     message: safeStatus === 400 ? "Invalid request." : safeStatus === 404 ? "Resource not found." : "Request failed.",
     requestId,
   };
-  const isReadRequest = req.method === "GET" || req.method === "HEAD" || req.path === "/api/public/student-records" || req.path === "/api/attendance/calculation-results/status";
+  const isReadRequest = req.method === "GET" || req.method === "HEAD" || req.path === "/api/public/student-records" || req.path === "/api/attendance/calculation-results/preview";
   const databaseMessages: Record<string, string> = {
     "57014": isReadRequest
       ? "The database read timed out. Attendance data may still be rebuilding. Try again shortly."

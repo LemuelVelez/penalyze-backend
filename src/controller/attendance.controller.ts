@@ -25,15 +25,11 @@ import {
   getAttendanceEventMergeImpact,
   purgeAttendanceImport,
   restoreAttendanceImport,
-  deleteCalculationResultsByIds,
-  deleteCalculationResultsBySchoolYear,
   deleteAttendanceImportsByIds,
   deleteAttendanceRecord,
   deleteManualAttendanceRecordsByIds,
   deleteManualAttendanceRecordsBySchoolYear,
   getAttendanceImport,
-  getCalculationStatus,
-  getCalculationPendingSummary,
   getEventCollegeExemptionImpact,
   getEventCollegeChecker,
   getEventYearLevelExemptionImpact,
@@ -43,7 +39,6 @@ import {
   listEventYearLevelExemptions,
   listAttendanceEventDuplicateGroups,
   listAttendanceFinalResults,
-  listCalculationResults,
   listAttendanceImports,
   listAttendanceRecords,
   listManualAttendanceRecords,
@@ -53,8 +48,7 @@ import {
   isValidAttendanceUploadCollege,
   previewCalculationResults,
   refreshAttendanceFinalResults,
-  refreshCalculationResults,
-  repairCalculationConsistency,
+  repairFinalResultConsistency,
   saveAttendanceFiles,
   saveAttendanceRows,
   saveManualAttendanceRecord,
@@ -1439,57 +1433,14 @@ export async function refreshFinalResults(
   }
 }
 
-export async function calculationPendingSummary(
-  req: Request,
-  res: Response,
-  next: NextFunction,
-) {
-  try {
-    const summary = await getCalculationPendingSummary(
-      req.query.schoolYearId
-        ? String(req.query.schoolYearId).trim()
-        : undefined,
-    );
-
-    res.json({ data: summary });
-  } catch (error) {
-    next(error);
-  }
-}
-
-export async function calculationStatus(
-  req: Request,
-  res: Response,
-  next: NextFunction,
-) {
-  try {
-    const status = await getCalculationStatus({
-      schoolYearId: req.body?.schoolYearId ?? req.body?.school_year_id,
-      importIds: parseImportIds(req.body?.importIds ?? req.body?.import_ids),
-      includeOutsideSelection: req.body?.includeOutsideSelection !== false,
-      sourceTypes: parseCalculationSourceTypes(
-        req.body?.sourceTypes ?? req.body?.source_types,
-      ),
-    });
-
-    res.json({ data: status });
-  } catch (error) {
-    next(error);
-  }
-}
-
-export async function repairCalculationConsistencyRows(
+export async function repairFinalResultConsistencyRows(
   req: AuthenticatedRequest,
   res: Response,
   next: NextFunction,
 ) {
   try {
-    const result = await runSubmittedJob<Awaited<ReturnType<typeof repairCalculationConsistency>>>("derived_refresh",req.body?.schoolYearId ?? req.body?.school_year_id ?? null,{operation:"repair",body:{
+    const result = await runSubmittedJob<Awaited<ReturnType<typeof repairFinalResultConsistency>>>("derived_refresh",req.body?.schoolYearId ?? req.body?.school_year_id ?? null,{operation:"repair_final",body:{
       schoolYearId: req.body?.schoolYearId ?? req.body?.school_year_id,
-      importIds: parseImportIds(req.body?.importIds ?? req.body?.import_ids),
-      sourceTypes: parseCalculationSourceTypes(
-        req.body?.sourceTypes ?? req.body?.source_types,
-      ),
     },actor:getMaintenanceActor(req)},getAuthenticatedUserId(req),undefined,()=>req.aborted||res.destroyed||res.writableEnded);
     res.json({
       message: result.repaired
@@ -1497,34 +1448,6 @@ export async function repairCalculationConsistencyRows(
         : "All expected-event totals are already consistent.",
       data: result,
     });
-  } catch (error) {
-    next(error);
-  }
-}
-
-export async function calculationResults(
-  req: Request,
-  res: Response,
-  next: NextFunction,
-) {
-  try {
-    const limit = Math.min(200, toPositiveInt(req.query.limit, 100));
-    const offset = toPositiveInt(req.query.offset, 0);
-    const records = await listCalculationResults({
-      schoolYearId: req.query.schoolYearId
-        ? String(req.query.schoolYearId).trim()
-        : undefined,
-      importIds: parseImportIds(req.query.importIds),
-      sourceTypes: parseCalculationSourceTypes(req.query.sourceTypes),
-      studentId: req.query.studentId
-        ? String(req.query.studentId).trim()
-        : undefined,
-      college: req.query.college ? String(req.query.college).trim() : undefined,
-      limit,
-      offset,
-    });
-
-    res.json({ data: records });
   } catch (error) {
     next(error);
   }
@@ -1545,55 +1468,6 @@ export async function previewCalculationResultRows(
     });
 
     res.json({ message: "Calculation preview generated.", data: records });
-  } catch (error) {
-    next(error);
-  }
-}
-
-export async function refreshCalculationResultRows(
-  req: Request,
-  res: Response,
-  next: NextFunction,
-) {
-  try {
-    const records = await runSubmittedJob<Awaited<ReturnType<typeof refreshCalculationResults>>>("derived_refresh",req.body?.schoolYearId ?? req.body?.school_year_id ?? null,{operation:"calculations",body:{
-      schoolYearId: req.body?.schoolYearId ?? req.body?.school_year_id,
-      importIds: parseImportIds(req.body?.importIds ?? req.body?.import_ids),
-      sourceTypes: parseCalculationSourceTypes(
-        req.body?.sourceTypes ?? req.body?.source_types,
-      ),
-    },actor:getMaintenanceActor(req)},getAuthenticatedUserId(req),undefined,()=>req.aborted||res.destroyed||res.writableEnded);
-
-    res.json({ message: "Calculation results refreshed.", data: records });
-  } catch (error) {
-    next(error);
-  }
-}
-
-export async function deleteCalculationResultRows(
-  req: Request,
-  res: Response,
-  next: NextFunction,
-) {
-  try {
-    const ids = getRequestRecordIds(req);
-    const schoolYearId = getRequestSchoolYearId(req);
-
-    if (!ids.length && !schoolYearId) {
-      res.status(400).json({
-        message: "Calculation result IDs or school year ID are required.",
-      });
-      return;
-    }
-
-    const result = ids.length
-      ? await deleteCalculationResultsByIds(ids)
-      : await deleteCalculationResultsBySchoolYear(schoolYearId);
-
-    res.json({
-      message: "Calculation results deleted successfully.",
-      data: result,
-    });
   } catch (error) {
     next(error);
   }

@@ -15,9 +15,8 @@ import {
   getDenominatorEventScopeCtesSql,
   getStudentEventOverrideExclusionSql,
   setStudentEventAttendance,
-  repairCalculationConsistency,
+  repairFinalResultConsistency,
   getExpectedEventGroupRepairCtesSql,
-  getSavedCalculationGroupRepairQuery,
   getSavedFinalGroupRepairQuery,
   selectExpectedEventGroupRepairTargets,
   getYearLevelKeySql,
@@ -338,10 +337,8 @@ test("attendance adjustments reject incomplete input before touching the databas
 
 test("consistency repair requires an explicit school year before writing results", async () => {
   await assert.rejects(
-    repairCalculationConsistency({
+    repairFinalResultConsistency({
       schoolYearId: undefined,
-      importIds: [],
-      sourceTypes: ["manual"],
     }),
     /Choose one school year to repair/,
   );
@@ -379,22 +376,6 @@ test("automatic repairs also cover partial stale-roster groups without accepting
     assert.match(sql, /raw_total_absences/);
     assert.match(sql, /THEN 'roster' ELSE 'imported_fallback'/);
   }
-});
-
-
-test("explicit saved-record repair stays inside the visible group and recalculates absences and fines", () => {
-  const sql = getSavedCalculationGroupRepairQuery();
-  assert.match(sql, /cr\.school_year_id = \$1::UUID/);
-  assert.match(sql, /cr\.calculation_scope_key = \$2::TEXT/);
-  assert.match(sql, /cr\.college_key = \$3::TEXT/);
-  assert.match(sql, /IS NOT DISTINCT FROM NULLIF\(\$5::TEXT, ''\)/);
-  assert.match(sql, /hidden_import\.deleted_at IS NOT NULL/);
-  assert.match(sql, /GREATEST\(\$4::INT - cr\.attended_events, 0\)/);
-  assert.match(sql, /affected\.imported_absences \+ affected\.manual_absences/);
-  assert.match(sql, /LEFT JOIN LATERAL/);
-  assert.match(sql, /penalty_id = matched\.penalty_id/);
-  assert.match(sql, /calculated_at = NOW\(\)/);
-  assert.match(sql, /RETURNING cr\.id/);
 });
 
 

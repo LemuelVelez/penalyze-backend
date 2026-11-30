@@ -3,12 +3,12 @@ import type { AttendanceImportProgress, SavedAttendanceImportResult, FineRecord 
 import { reviewAttendanceRequest, reviewAttendanceRequestGroup, type AttendanceRequestReviewProgress } from "./attendance-requests.service";
 import type { PoolClient } from "pg";
 import type { MaintenanceJob } from "../database/model/schema.model";
-import { createEventCollegeExemptions, createEventYearLevelExemptions, deleteEventExemptionsByIds, saveManualAttendanceRecords, writeStudentEventAttendancesWithClient, planStudentEventRefreshKeys, planScopedStudentRefreshKeys, isMasterlistDerivedRefreshScope, prepareMasterlistDerivedRefresh, finishMasterlistDerivedRefresh, readRefreshedAttendanceFinalResultsWithClient, refreshAttendanceFinalResultsWithClient, refreshCalculationResultsWithClient, refreshPenaltyResultsForSchoolYearWithClient, bumpDerivedResultVersionWithClient, repairCalculationConsistency, acknowledgeCalculationInputChangesWithClient, resolveUnattachedAttendanceEventIdsWithClient, getCalculationStatus, syncAbsencesForStudents, type MaintenanceRefreshScope, type StudentEventAttendanceChange } from "./attendance.service";
+import { createEventCollegeExemptions, createEventYearLevelExemptions, deleteEventExemptionsByIds, saveManualAttendanceRecords, writeStudentEventAttendancesWithClient, planStudentEventRefreshKeys, planScopedStudentRefreshKeys, isMasterlistDerivedRefreshScope, prepareMasterlistDerivedRefresh, finishMasterlistDerivedRefresh, readRefreshedAttendanceFinalResultsWithClient, refreshAttendanceFinalResultsWithClient, refreshPenaltyResultsForSchoolYearWithClient, bumpDerivedResultVersionWithClient, repairFinalResultConsistency, resolveUnattachedAttendanceEventIdsWithClient, syncAbsencesForStudents, type MaintenanceRefreshScope, type StudentEventAttendanceChange } from "./attendance.service";
 import type { JobHandler } from "./maintenance-jobs.service";
 import { finishRepositoryImportSource, verifyRepositoryImportSources, type RepositoryImportSource } from "../controller/penalyze-sync.controller";
 
-type DerivedOptions = Parameters<typeof refreshCalculationResultsWithClient>[1] & {importId?:string};
-type RepairOptions = Parameters<typeof repairCalculationConsistency>[0];
+type DerivedOptions = Parameters<typeof refreshAttendanceFinalResultsWithClient>[1] & {importId?:string};
+type RepairOptions = Parameters<typeof repairFinalResultConsistency>[0];
 type Input = {operation:string;body:Record<string,unknown>;actor?:RepairOptions["actor"]; finalResultId?:string;requestId?:string;repositorySources?:RepositoryImportSource[]};
 type State = { fines?:FineRecord[]; scopes:MaintenanceRefreshScope[]; result?:unknown; scopeIndex:number; offset:number; refreshKeys?:string[] | null; refreshOffset?:number; refreshPlanPending?:boolean;repositoryOffset?:number };
 const EVENT_REFRESH_BATCH_SIZE = 50;
@@ -38,7 +38,11 @@ export function attendanceMaintenanceHandler(kind:string):JobHandler {
     if (!job.input) throw validation("Missing saved operation input.");
     return {phase:"primary",total:0,cursor:{},state:{scopes:[],scopeIndex:0,offset:0}};
   }, async step(client:PoolClient,job:MaintenanceJob,onProgress) {
-    const input = job.input as Input;
+    const savedInput = job.input as Input;
+    const input = kind === "derived_refresh" && savedInput.operation === "calculations"
+      ? { ...savedInput, operation: "final" }
+      : kind === "derived_refresh" && savedInput.operation === "repair"
+        ? { ...savedInput, operation: "repair_final" } : savedInput;
     const state = job.state as State;
     const options = input.body as DerivedOptions;
     const finalRefresh = kind === "derived_refresh" && input.operation === "final";
@@ -101,15 +105,8 @@ export function attendanceMaintenanceHandler(kind:string):JobHandler {
         if(input.operation === "single") state.result=await reviewAttendanceRequest(input.requestId,job.created_by,input.body as Parameters<typeof reviewAttendanceRequest>[2],report,undefined,primary);
         else state.result=await reviewAttendanceRequestGroup(job.created_by,input.body as Parameters<typeof reviewAttendanceRequestGroup>[1],report,undefined,primary);
       } else if(kind === "derived_refresh") {
-        if(input.operation === "repair") {state.result=await repairCalculationConsistency({...options,actor:input.actor},primary);done=true;}
-        else if(input.operation === "calculations") {
-          await resolveUnattachedAttendanceEventIdsWithClient(client,job.school_year_id);
-          const status=await getCalculationStatus({...options,includeOutsideSelection:false},client);
-          if(!status.pending) throw Object.assign(new Error("Calculation is already up to date. Add or change attendance data before calculating again."),{statusCode:409,expose:true});
-          state.result=await refreshCalculationResultsWithClient(client,{...options,resolveUnattachedEvents:false});
-          await acknowledgeCalculationInputChangesWithClient(client,options);
-          state.scopes.push({schoolYearId:job.school_year_id});
-        } else if(input.operation === "final") state.scopes.push({schoolYearId:job.school_year_id});
+        if(input.operation === "repair_final") {state.result=await repairFinalResultConsistency({...options,actor:input.actor},primary);done=true;}
+        else if(input.operation === "final") state.scopes.push({schoolYearId:job.school_year_id});
         else if(input.operation === "penalties") state.scopes.push({schoolYearId:job.school_year_id});
         else throw validation("Invalid derived refresh operation.");
       } else throw validation("Unsupported saved operation.");
