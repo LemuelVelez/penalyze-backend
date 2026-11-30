@@ -1,3 +1,37 @@
+# Attendance Discrepancy Resolver + redundant processing removal
+
+Separate increment; Phase 6–10 roadmap below is unchanged. No tests, builds, npm, tsc, vite, linters or verification passes were run, as requested.
+
+## Scope
+- Added admin-only saved, local-file and repository discrepancy review, exact original-ID/name grouped reassignment, review notes, guarded server-recomputed recommendation batches, focus review, and wizard hand-off.
+- Migration: `057_create_attendance_discrepancy_reviews.sql` (apply before deploying the new API); adds the review table and unique group index.
+- Endpoints under `/api/attendance/discrepancies`: GET list; POST `/resolve`, `/resolve-recommended`, `/review`, `/scan-files`, `/scan-repository`; DELETE `/review`. Existing final-attendance unmatched endpoint adds `countOnly=1`; existing reassign endpoint retains its response contract.
+- Removed term-wide reconciliation from ordinary import saves and maintenance planning; student upserts occur on saved matched rows. Post-commit refresh uses maintenance scopes; count calculation is shared. New or changed events conservatively trigger term-wide masterlist refresh even if no rows were saved.
+- Deleted `penalyze/src/pages/main/calculate.tsx`. A changed-files archive cannot encode deletion: remove this file manually after overlaying the archive.
+
+## Decisions and limitations
+- Reopening preserves the manually established student assignment, storing a `discrepancyReopened` marker in the original JSON; it does not undo the identity fix or financial records. The next explicit fix clears the marker.
+- `UNMATCHED_NAME` distinguishes unresolved identities with partial name suggestions from ambiguous automatic matches or identities with no suggestions; it requires manual review and is not eligible for bulk fixing. `SHARED_NAME_MULTIPLE_IDS` is informational without a masterlist.
+- Local/repository ignored notes are session-only; only explicit target choices are sent to the existing import wizard. The scan term is explicit; overrides are not applied when the wizard detects a different term. The wizard still requires its ordinary event, college, duplicate and repository revision checks.
+- Focus review navigates the currently loaded server page (use pagination for additional saved groups). The navigation count is for the active year and refreshes on navigation, focus and discrepancy actions.
+- No runtime or compilation validation was performed. Existing paused maintenance checkpoints were not migrated. Source changes are supplied as an overlay, not complete projects.
+
+## Changed and added files
+
+- `src/services/masterlist.service.ts`
+- `src/services/attendance-discrepancy.service.ts`
+- `src/services/attendance.service.ts`
+- `src/services/audit-log.service.ts`
+- `src/controller/masterlist.controller.ts`
+- `src/controller/attendance-discrepancy.controller.ts`
+- `src/controller/penalyze-sync.controller.ts`
+- `src/server.ts`
+- `src/database/model/schema.model.ts`
+- `src/database/migration/057_create_attendance_discrepancy_reviews.sql`
+- `CHANGES.md`
+
+---
+
 # Penalyze — Phase 6 checkpoint (partial)
 
 **Overall status: 50% complete (5 of 10 phases Done).** Resume at Phase 6, sub-step 3: convert Attendance, Fines, History and Manual Attendance to current-page server loading. The uploaded baseline already completed Phases 1–5; those implementations remain in place. This increment does not complete Phase 6. No tests, builds, npm, tsc, vite, linters or verification passes were run.

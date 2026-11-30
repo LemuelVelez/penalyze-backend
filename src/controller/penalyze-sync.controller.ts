@@ -163,12 +163,21 @@ export async function listRepositoryUploads(req: AuthenticatedRequest, res: Resp
   } catch (error) { errorResponse(error, res, next); }
 }
 
+export async function downloadRepositoryUploadBuffer(id:string) {
+  if(!UUID.test(id))throw Object.assign(new Error("Invalid upload ID."),{statusCode:400,expose:true});
+  return readBoundedResponse(await repositoryRequest(`/uploads/${encodeURIComponent(id)}/download`),MAX_DOWNLOAD_BYTES);
+}
+export async function downloadRepositoryScanFiles(ids:string[]) {
+  const uploads=await getRepositoryUploads();
+  const files=[];
+  for(const id of ids){const upload=uploads.find(u=>u.id===id);if(!upload||!["untracked","outdated"].includes(upload.penalyzeStatus))throw Object.assign(new Error("Workbook is no longer eligible for review."),{statusCode:409,expose:true});files.push({originalname:upload.originalName,buffer:await downloadRepositoryUploadBuffer(id)});}
+  return files;
+}
 export async function downloadRepositoryUpload(req: AuthenticatedRequest, res: Response, next: NextFunction) {
   const id = String(req.params.id ?? "");
   if (!UUID.test(id)) { res.status(400).json({ message: "Invalid upload ID." }); return; }
   try {
-    const response = await repositoryRequest(`/uploads/${encodeURIComponent(id)}/download`);
-    const data = await readBoundedResponse(response, MAX_DOWNLOAD_BYTES);
+    const data = await downloadRepositoryUploadBuffer(id);
     res.setHeader("Content-Type", "application/octet-stream");
     res.setHeader("X-Content-Type-Options", "nosniff");
     res.setHeader("Cache-Control", "no-store");

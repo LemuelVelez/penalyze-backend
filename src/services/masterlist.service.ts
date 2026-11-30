@@ -81,7 +81,7 @@ function checkFilename(file: string, year: SchoolYearRecord) {
 }
 type Profile = { studentId: string; name: string; program?: string | null; college?: string | null; yearLevel?: string | null; reconciledStudentNumber?: string };
 type Resolution = { status: MasterlistStatus; master?: StudentMasterlistRecord; reason?: string };
-type MasterIndex = { rows: StudentMasterlistRecord[]; ids: Map<string, StudentMasterlistRecord>; names: Map<string, StudentMasterlistRecord[]>; tokens: Map<string, StudentMasterlistRecord[]>; serials: Map<string, StudentMasterlistRecord[]> };
+export type MasterIndex = { rows: StudentMasterlistRecord[]; ids: Map<string, StudentMasterlistRecord>; names: Map<string, StudentMasterlistRecord[]>; tokens: Map<string, StudentMasterlistRecord[]>; serials: Map<string, StudentMasterlistRecord[]> };
 export type MasterlistCache = Map<string, MasterIndex>;
 
 export async function loadMasterlist(client: PoolClient, schoolYearId: string, cache: MasterlistCache = new Map()): Promise<MasterIndex> {
@@ -105,7 +105,7 @@ export async function loadMasterlist(client: PoolClient, schoolYearId: string, c
   }
   cache.set(schoolYearId, index); return index;
 }
-function resolve(index: MasterIndex, profile: Profile): Resolution {
+export function resolveMasterlistProfile(index: MasterIndex, profile: Profile): Resolution {
   if (!index.rows.length) return { status: "no_masterlist" };
   if (profile.reconciledStudentNumber) {
     const master = index.ids.get(normalizeStudentNumberKey(profile.reconciledStudentNumber));
@@ -157,7 +157,7 @@ function resolve(index: MasterIndex, profile: Profile): Resolution {
       : "No unique masterlist student matches the uploaded ID and name." };
 }
 export async function resolveStudentAgainstMasterlist(client: PoolClient, schoolYearId: string, profile: Profile, cache: MasterlistCache = new Map()): Promise<Resolution> {
-  return resolve(await loadMasterlist(client, schoolYearId, cache), profile);
+  return resolveMasterlistProfile(await loadMasterlist(client, schoolYearId, cache), profile);
 }
 export async function reconcileAttendanceRow(client: PoolClient, schoolYearId: string, row: ParsedAttendanceRow, cache: MasterlistCache): Promise<ParsedAttendanceRow> {
   const original = row.masterlist_original ?? { studentId: row.studentId, name: row.name, college: row.college, program: row.program, yearLevel: row.yearLevel };
@@ -417,7 +417,7 @@ async function reconcileStep(client: PoolClient, schoolYear: SchoolYearRecord, p
           const profileKey = JSON.stringify([original.studentId, original.name, original.reconciledStudentNumber ?? "", original.college, original.program, original.yearLevel]);
           let resolution = resolutionCache.get(profileKey);
           if (!resolution) {
-            resolution = resolve(index, original);
+            resolution = resolveMasterlistProfile(index, original);
             resolutionCache.set(profileKey, resolution);
           }
           if (resolution.master) matched.add(resolution.master.student_number);
@@ -431,7 +431,7 @@ async function reconcileStep(client: PoolClient, schoolYear: SchoolYearRecord, p
         const profileKey = JSON.stringify([original.studentId, original.name, original.reconciledStudentNumber ?? "", original.college, original.program, original.yearLevel]);
         let resolution = resolutionCache.get(profileKey);
         if (!resolution) {
-          resolution = resolve(index, original);
+          resolution = resolveMasterlistProfile(index, original);
           resolutionCache.set(profileKey, resolution);
         }
         const key = `${normalizeStudentNumberKey(original.studentId)}|${normalizeNameKey(original.name)}`;
@@ -905,7 +905,7 @@ type UploadCheckpoint = {
 type UploadStep = { done:false; progress:MasterlistProgress } | { done:true; result:UploadResult };
 const RESUMABLE_ABSENCE_CHUNK_SIZE = 25;
 
-async function getUploadCheckpoint(client:PoolClient,schoolYearId:string) {
+export async function getUploadCheckpoint(client:PoolClient,schoolYearId:string) {
   return (await client.query<UploadCheckpoint>(`SELECT id,file_name,file_hash,rows_total,rows_valid,rows_invalid,phase,import_id,processed,cardinality(student_ids) AS total_students FROM student_masterlist_upload_jobs WHERE school_year_id=$1`,[schoolYearId])).rows[0] ?? null;
 }
 function absenceCheckpoint(processed:number,total:number):MasterlistProgress {
@@ -1017,7 +1017,7 @@ export const deleteMasterlist = (importId: string) => withTransaction(async clie
   return { schoolYear: year, deletedRows: result.rowCount ?? 0 };
 });
 
-export type MasterlistFilters = { schoolYearId?: string; search?: string; college?: string; yearLevel?: string; program?: string; limit?: number; offset?: number; includeUnmatched?: boolean };
+export type MasterlistFilters = { schoolYearId?: string; search?: string; college?: string; yearLevel?: string; program?: string; limit?: number; offset?: number; includeUnmatched?: boolean; countOnly?: boolean };
 function matchesSearch(studentNumber: string, name: string, search?: string) {
   const text = search?.trim();
   if (!text) return true;
@@ -1159,14 +1159,12 @@ export async function getFinalAttendance(f:MasterlistFilters, exportAll=false) {
     }) : pageFinals.map(r=>({student_number:r.student_id,name:r.name,last_name:null,given_name:null,middle_initial:null,program:r.program,year_level:r.year_level,college:r.college,attended_events:r.attended_events,expected_events:r.expected_events,total_absences:r.total_absences,attendance_status:r.attendance_status,event_details:eventValues(r,finalByUuid.get(r.id))}));
     const includeUnmatched=exportAll || f.includeUnmatched === true;
     const unmatched=includeUnmatched ? await loadUnmatched(client,schoolYear.id,index,f) : [];
+    if (includeUnmatched && exportAll) scoreUnmatched(index,unmatched);
     const programRows=hasMasterlist ? index.rows : baseFinals;
     return {rows,total:hasMasterlist ? filteredMaster.length : filteredFinals.length,schoolYear,events,unmatched,unmatchedCount:includeUnmatched ? unmatched.length : null,hasMasterlist,programs:[...new Set(programRows.filter(r=>!f.college || normalizeCollegeKey(r.college)===normalizeCollegeKey(f.college)).map(r=>r.program).filter((p):p is string=>!!p))].sort()};
   }, exportAll);
 }
-async function loadUnmatched(client: PoolClient, schoolYearId: string, index: MasterIndex, f: MasterlistFilters) {
-    const unmatched:Array<{student_id:string;name:string;college:string|null;program:string|null;year_level:string|null;reason:string;is_placeholder:boolean;id_owner:{student_number:string;full_name:string}|null;suggestions:Array<Pick<StudentMasterlistRecord,"student_number"|"full_name"|"program"|"year_level"|"college"> & {score:number;confidence:"high"|"medium"|"low";match_reasons:string[]}>}>=[];
-    if(index.rows.length) {
-      // Separate partial-name index for suggestions only; automatic resolution stays unchanged.
+export function buildPartialNameIndex(index: MasterIndex) {
       const partialTokens = new Map<string, Set<StudentMasterlistRecord>>();
       for (const master of index.rows) {
         for (const token of nameTokens(normalizeNameKey(`${master.last_name} ${master.given_name}`))) {
@@ -1177,19 +1175,17 @@ async function loadUnmatched(client: PoolClient, schoolYearId: string, index: Ma
           }
         }
       }
-      const source=(await client.query<Existing & { reconciled_student_number: string | null; stored_unmatched: boolean }>(`SELECT DISTINCT ON (LOWER(TRIM(student_id)),name,reconciled_student_number) * FROM (SELECT ar.id,COALESCE(ar.masterlist_original->>'studentId',ar.student_id) AS student_id,COALESCE(ar.masterlist_original->>'name',ar.name) AS name,COALESCE(ar.masterlist_original->>'college',ar.college) AS college,COALESCE(ar.masterlist_original->>'program',ar.program) AS program,COALESCE(ar.masterlist_original->>'yearLevel',ar.year_level) AS year_level,ar.masterlist_original->>'reconciledStudentNumber' AS reconciled_student_number, ar.masterlist_status='unmatched' AS stored_unmatched FROM attendance_records ar WHERE ar.school_year_id=$1 AND ${getAttendanceRecordVisibilitySql("ar")} UNION ALL SELECT id,COALESCE(masterlist_original->>'studentId',student_id),COALESCE(masterlist_original->>'name',name),COALESCE(masterlist_original->>'college',college),COALESCE(masterlist_original->>'program',program),COALESCE(masterlist_original->>'yearLevel',year_level),masterlist_original->>'reconciledStudentNumber',masterlist_status='unmatched' FROM manual_attendance_records WHERE school_year_id=$1 UNION ALL SELECT id,student_id,name,college,program,year_level,NULL::text,false FROM attendance_final_results WHERE school_year_id=$1 AND import_id IS NULL UNION ALL SELECT id,student_id,name,college,program,year_level,NULL::text,false FROM attendance_requests WHERE school_year_id=$1 UNION ALL SELECT id,student_id,name,NULL::text,NULL::text,NULL::text,NULL::text,false FROM penalty_results WHERE school_year_id=$1 UNION ALL SELECT id,student_id,name,NULL::text,NULL::text,NULL::text,NULL::text,false FROM fines WHERE school_year_id=$1) q ORDER BY LOWER(TRIM(student_id)),name,reconciled_student_number,stored_unmatched DESC NULLS LAST,(college IS NOT NULL) DESC,(program IS NOT NULL) DESC`,[schoolYearId])).rows;
-      for (const row of source) {
-        const resolution = resolve(index, {studentId:row.student_id,name:row.name,college:row.college,program:row.program,yearLevel:row.year_level,reconciledStudentNumber:row.reconciled_student_number ?? undefined});
-        if (row.stored_unmatched || resolution.status === "unmatched") {
-          const owner = index.ids.get(normalizeStudentNumberKey(row.student_id));
-          const college = normalizeCollegeKey(collegeForProgram(row.program) ?? row.college);
-          const year = normalizeYearLevelKey(row.year_level);
-          const program = normalizeProgram(row.program);
-          const initials = programInitials(row.program);
-          const placeholder = isPlaceholderStudentNumber(row.student_id);
-          const nameKey = normalizeNameKey(row.name);
+  return partialTokens;
+}
+export function buildMasterlistSuggestions(index: MasterIndex, profile: Profile, partialTokens: ReturnType<typeof buildPartialNameIndex>) {
+          const college = normalizeCollegeKey(collegeForProgram(profile.program) ?? profile.college);
+          const year = normalizeYearLevelKey(profile.yearLevel);
+          const program = normalizeProgram(profile.program);
+          const initials = programInitials(profile.program);
+          const placeholder = isPlaceholderStudentNumber(profile.studentId);
+          const nameKey = normalizeNameKey(profile.name);
           const uploadedTokens = nameTokens(nameKey);
-          const candidates = new Set(masterlistNameSignatures(row.name).flatMap(signature => index.tokens.get(signature) ?? []));
+          const candidates = new Set(masterlistNameSignatures(profile.name).flatMap(signature => index.tokens.get(signature) ?? []));
           for (const token of uploadedTokens) {
             for (const signature of nameTokenSignatures(token)) {
               for (const master of partialTokens.get(signature) ?? []) candidates.add(master);
@@ -1199,8 +1195,8 @@ async function loadUnmatched(client: PoolClient, schoolYearId: string, index: Ma
             const masterKey = normalizeNameKey(`${m.last_name} ${m.given_name}`);
             const shared = sharedNameTokenCount(nameKey, masterKey);
             if (!shared) return [];
-            const rank = masterlistNameMatchRank(row.name, m.last_name, m.given_name);
-            const sameSurname = surnameTokensOverlap(row.name, m.last_name);
+            const rank = masterlistNameMatchRank(profile.name, m.last_name, m.given_name);
+            const sameSurname = surnameTokensOverlap(profile.name, m.last_name);
             const sameGivenName = nameTokens(normalizeNameKey(m.given_name)).some(token => uploadedTokens.includes(token));
             const fuzzy = nameTokens(masterKey).some(token =>
               !uploadedTokens.includes(token) && uploadedTokens.some(other => nameTokensAgree(other, token)));
@@ -1208,7 +1204,7 @@ async function loadUnmatched(client: PoolClient, schoolYearId: string, index: Ma
             const sameYear = !!year && normalizeYearLevelKey(m.year_level) === year;
             const sameProgram = (!!program && normalizeProgram(m.program) === program) ||
               (!!initials && programInitials(m.program) === initials);
-            const similarity = placeholder ? 0 : studentIdSimilarity(row.student_id, m.student_number);
+            const similarity = placeholder ? 0 : studentIdSimilarity(profile.studentId, m.student_number);
             const score = rank * 1000 + shared * 30 + Number(sameSurname) * 15 +
               Number(sameGivenName) * 10 + Number(sameCollege) * 5 + Number(sameProgram) * 5 +
               Number(sameYear) * 5 + similarity * 3;
@@ -1225,13 +1221,29 @@ async function loadUnmatched(client: PoolClient, schoolYearId: string, index: Ma
           }).sort((a,b) => b.score - a.score || a.m.last_name.localeCompare(b.m.last_name) ||
             a.m.given_name.localeCompare(b.m.given_name) || a.m.student_number.localeCompare(b.m.student_number))
             .slice(0,20)
-            .map(({m,score,confidence,match_reasons})=>({student_number:m.student_number,full_name:m.full_name,program:m.program,year_level:m.year_level,college:m.college,score,confidence,match_reasons}));
+            .map(({m,score,confidence,match_reasons})=>({student_number:m.student_number,full_name:m.full_name,id:m.id,last_name:m.last_name,given_name:m.given_name,middle_initial:m.middle_initial,program:m.program,year_level:m.year_level,college:m.college,score,confidence,match_reasons}));
+  return suggestions;
+}
+async function loadUnmatched(client: PoolClient, schoolYearId: string, index: MasterIndex, f: MasterlistFilters) {
+    const unmatched:Array<{student_id:string;name:string;college:string|null;program:string|null;year_level:string|null;reason:string;is_placeholder:boolean;id_owner:{student_number:string;full_name:string}|null;suggestions:ReturnType<typeof buildMasterlistSuggestions>}>=[];
+    if(index.rows.length) {
+      const source=(await client.query<Existing & { reconciled_student_number: string | null; stored_unmatched: boolean }>(`SELECT DISTINCT ON (LOWER(TRIM(student_id)),name,reconciled_student_number) * FROM (SELECT ar.id,COALESCE(ar.masterlist_original->>'studentId',ar.student_id) AS student_id,COALESCE(ar.masterlist_original->>'name',ar.name) AS name,COALESCE(ar.masterlist_original->>'college',ar.college) AS college,COALESCE(ar.masterlist_original->>'program',ar.program) AS program,COALESCE(ar.masterlist_original->>'yearLevel',ar.year_level) AS year_level,ar.masterlist_original->>'reconciledStudentNumber' AS reconciled_student_number, ar.masterlist_status='unmatched' AS stored_unmatched FROM attendance_records ar WHERE ar.school_year_id=$1 AND ${getAttendanceRecordVisibilitySql("ar")} UNION ALL SELECT id,COALESCE(masterlist_original->>'studentId',student_id),COALESCE(masterlist_original->>'name',name),COALESCE(masterlist_original->>'college',college),COALESCE(masterlist_original->>'program',program),COALESCE(masterlist_original->>'yearLevel',year_level),masterlist_original->>'reconciledStudentNumber',masterlist_status='unmatched' FROM manual_attendance_records WHERE school_year_id=$1 UNION ALL SELECT id,student_id,name,college,program,year_level,NULL::text,false FROM attendance_final_results WHERE school_year_id=$1 AND import_id IS NULL UNION ALL SELECT id,student_id,name,college,program,year_level,NULL::text,false FROM attendance_requests WHERE school_year_id=$1 UNION ALL SELECT id,student_id,name,NULL::text,NULL::text,NULL::text,NULL::text,false FROM penalty_results WHERE school_year_id=$1 UNION ALL SELECT id,student_id,name,NULL::text,NULL::text,NULL::text,NULL::text,false FROM fines WHERE school_year_id=$1) q ORDER BY LOWER(TRIM(student_id)),name,reconciled_student_number,stored_unmatched DESC NULLS LAST,(college IS NOT NULL) DESC,(program IS NOT NULL) DESC`,[schoolYearId])).rows;
+      for (const row of source) {
+        const resolution = resolveMasterlistProfile(index, {studentId:row.student_id,name:row.name,college:row.college,program:row.program,yearLevel:row.year_level,reconciledStudentNumber:row.reconciled_student_number ?? undefined});
+        if (row.stored_unmatched || resolution.status === "unmatched") {
+          const owner = index.ids.get(normalizeStudentNumberKey(row.student_id));
+          const suggestions: ReturnType<typeof buildMasterlistSuggestions> = [];
           unmatched.push({student_id:row.student_id,name:row.name,college:row.college,program:row.program,year_level:row.year_level,reason:resolution.reason ?? "Saved unmatched row; assign the correct student or reconcile again.",is_placeholder:isPlaceholderStudentNumber(row.student_id),id_owner:owner?{student_number:owner.student_number,full_name:owner.full_name}:null,suggestions});
         }
       }
     }
     const filteredUnmatched=unmatched.filter(r=>(!f.college || normalizeCollegeKey(r.college)===normalizeCollegeKey(f.college)) && (!f.yearLevel || normalizeYearLevelKey(r.year_level)===normalizeYearLevelKey(f.yearLevel)) && (!f.program || normalizeProgram(r.program)===normalizeProgram(f.program)) && matchesSearch(r.student_id,r.name,f.search));
     return filteredUnmatched;
+}
+function scoreUnmatched(index: MasterIndex, rows: Awaited<ReturnType<typeof loadUnmatched>>) {
+  const partialTokens=buildPartialNameIndex(index);
+  for(const row of rows) row.suggestions=buildMasterlistSuggestions(index,{studentId:row.student_id,name:row.name,college:row.college,program:row.program,yearLevel:row.year_level},partialTokens);
+  return rows;
 }
 export async function getFinalAttendanceUnmatched(f: MasterlistFilters) {
   return withFinalAttendanceSnapshot(async client => {
@@ -1241,7 +1253,7 @@ export async function getFinalAttendanceUnmatched(f: MasterlistFilters) {
     const index=await loadMasterlist(client,schoolYear.id);
     const rows=await loadUnmatched(client,schoolYear.id,index,f);
     const offset=f.offset ?? 0;
-    return {rows:rows.slice(offset,offset+(f.limit ?? 50)),total:rows.length};
+    return {rows:f.countOnly ? [] : scoreUnmatched(index,rows.slice(offset,offset+(f.limit ?? 50))),total:rows.length};
   });
 }
 export async function exportFinalAttendance(f:MasterlistFilters) {
@@ -1270,11 +1282,10 @@ export async function exportFinalAttendance(f:MasterlistFilters) {
 }
 
 
-export async function reassignStudentAttendance(input: {schoolYearId:string; originalStudentId:string; originalName:string; studentNumber:string}) {
+export type ReassignStudentInput = {schoolYearId:string; originalStudentId:string; originalName:string; studentNumber:string};
+export async function reassignStudentAttendanceWithClient(client: PoolClient,input: ReassignStudentInput,options: {index?:MasterIndex; requireSource?:boolean} = {}) {
   const {schoolYearId, originalStudentId, originalName, studentNumber} = input;
-  return withTransaction(async client => {
-    await lockAttendanceAbsenceSync(client);
-    const index = await loadMasterlist(client,schoolYearId);
+    const index = options.index ?? await loadMasterlist(client,schoolYearId);
     const master = index.ids.get(normalizeStudentNumberKey(studentNumber));
     if (!master) throw bad(`${studentNumber} is not in the masterlist for this school year.`);
     const previousKeys = new Set<string>([originalStudentId]);
@@ -1291,12 +1302,13 @@ export async function reassignStudentAttendance(input: {schoolYearId:string; ori
         if (table === "attendance_records" && row.masterlist_status === "unmatched") {
           await client.query("DELETE FROM fines WHERE school_year_id=$1 AND attendance_record_id=$2",[schoolYearId,row.id]);
         }
-        const original = {...(row.masterlist_original ?? {studentId:row.student_id,name:row.name,college:row.college,program:row.program,yearLevel:row.year_level}),reconciledStudentNumber:master.student_number};
+        const original = {...(row.masterlist_original ?? {studentId:row.student_id,name:row.name,college:row.college,program:row.program,yearLevel:row.year_level}),reconciledStudentNumber:master.student_number,discrepancyReopened:false};
         const updated = await client.query(`UPDATE ${table} SET student_id=$2,name=$3,year_level=$4,program=$5,college=$6,masterlist_status='matched_by_id',masterlist_original=$7::jsonb,updated_at=NOW() WHERE id=$1`,[row.id,master.student_number,master.full_name,master.year_level,master.program,master.college,JSON.stringify(original)]);
         recordsUpdated += updated.rowCount ?? 0;
         if (table === "attendance_records") await client.query("UPDATE fines SET student_id=$2,name=$3,updated_at=NOW() WHERE school_year_id=$4 AND attendance_record_id=$1",[row.id,master.student_number,master.full_name,schoolYearId]);
       }
     }
+    if (options.requireSource && !recordsUpdated) return {studentNumber:master.student_number,name:master.full_name,recordsUpdated,studentIds:[] as string[]};
     const oldKeys = [...new Set([...previousKeys].map(normalizeStudentNumberKey))];
     const sameNameIds = async (table: string, keys: string[]) => (await client.query<{id:string;name:string}>(`SELECT id,name FROM ${table} WHERE school_year_id=$1 AND public.masterlist_student_number_key(student_id)=ANY($2::text[]) FOR UPDATE`,[schoolYearId,keys])).rows.filter(r=>previousNames.has(normalizeNameKey(r.name))).map(r=>r.id);
     const requests = await sameNameIds("attendance_requests",[normalizeStudentNumberKey(originalStudentId)]);
@@ -1320,9 +1332,20 @@ export async function reassignStudentAttendance(input: {schoolYearId:string; ori
     await client.query(`INSERT INTO students(student_id,name,year_level,program,college) SELECT $1,$2,$3,$4,$5 WHERE NOT EXISTS (${otherTermReferences("$1::text", "$6::uuid")}) ON CONFLICT ((LOWER(TRIM(student_id)))) DO UPDATE SET name=EXCLUDED.name,year_level=EXCLUDED.year_level,program=EXCLUDED.program,college=EXCLUDED.college,updated_at=NOW()`,[master.student_number,master.full_name,master.year_level,master.program,master.college,schoolYearId]);
     await client.query(`DELETE FROM students s WHERE public.masterlist_student_number_key(s.student_id)=ANY($2::text[]) AND NOT EXISTS (SELECT 1 FROM student_masterlist m WHERE m.school_year_id=$1 AND m.student_number_key=public.masterlist_student_number_key(s.student_id)) AND NOT EXISTS (${scopedTables.map(t=>`SELECT 1 FROM ${t} WHERE public.masterlist_student_number_key(student_id)=public.masterlist_student_number_key(s.student_id)`).join(" UNION ALL ")} UNION ALL SELECT 1 FROM attendance_student_event_overrides WHERE public.masterlist_student_number_key(student_key)=public.masterlist_student_number_key(s.student_id))`,[schoolYearId,oldKeys]);
     await client.query("SELECT set_config('penalyze.masterlist_school_year','',true)");
-    await syncAbsencesForStudents(client,[master.student_number,...previousKeys].filter(id=>!isPlaceholderStudentNumber(id)),schoolYearId,true,true);
-    await processAttendanceChangeWithClient(client,{schoolYearIds:[schoolYearId],reason:"masterlist_reassignment"});
-    return {studentNumber:master.student_number,name:master.full_name,recordsUpdated};
+    return {studentNumber:master.student_number,name:master.full_name,recordsUpdated,studentIds:[...new Set([master.student_number,...previousKeys])].filter(id=>!isPlaceholderStudentNumber(id))};
+}
+export async function assertMasterlistReassignmentReady(client:PoolClient,schoolYearId:string) {
+  const pending=await getUploadCheckpoint(client,schoolYearId);
+  if(pending && pending.phase!=="staged") throw Object.assign(new Error("Resume the unfinished masterlist upload before resolving attendance."),{statusCode:409,expose:true});
+}
+export async function reassignStudentAttendance(input:ReassignStudentInput) {
+  return withTransaction(async client=>{
+    await lockAttendanceAbsenceSync(client);
+    await assertMasterlistReassignmentReady(client,input.schoolYearId);
+    const {studentIds,...result}=await reassignStudentAttendanceWithClient(client,input);
+    await syncAbsencesForStudents(client,studentIds,input.schoolYearId,true,true);
+    await processAttendanceChangeWithClient(client,{schoolYearIds:[input.schoolYearId],studentIds,reason:"masterlist_reassignment"});
+    return result;
   });
 }
 

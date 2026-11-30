@@ -8,7 +8,7 @@ function filters(req:Request):MasterlistFilters {
   const schoolYearId=text("schoolYearId");
   if (req.query.schoolYearId !== undefined && (!schoolYearId || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(schoolYearId))) throw Object.assign(new Error("Invalid schoolYearId."), { statusCode: 400, expose: true });
   const limit=Number(text("limit") ?? 50),offset=Number(text("offset") ?? 0);
-  return {schoolYearId,search:text("search"),college:text("college"),program:text("program"),yearLevel:text("yearLevel"),limit:Number.isFinite(limit)?Math.max(1,Math.min(200,Math.floor(limit))):50,offset:Number.isFinite(offset)?Math.max(0,Math.floor(offset)):0,includeUnmatched:text("includeUnmatched")==="1"};
+  return {schoolYearId,search:text("search"),college:text("college"),program:text("program"),yearLevel:text("yearLevel"),limit:Number.isFinite(limit)?Math.max(1,Math.min(200,Math.floor(limit))):50,offset:Number.isFinite(offset)?Math.max(0,Math.floor(offset)):0,includeUnmatched:text("includeUnmatched")==="1",countOnly:text("countOnly")==="1"};
 }
 export async function upload(req:AuthenticatedRequest,res:Response) { if(!req.file){res.status(400).json({message:"Choose a masterlist file."});return;} res.json(await uploadMasterlist(req.file,req.user?.sub)); }
 export async function list(req:Request,res:Response) {res.json(await listMasterlist(filters(req)));}

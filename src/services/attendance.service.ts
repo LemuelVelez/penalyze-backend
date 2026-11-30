@@ -1,6 +1,6 @@
 import { isPlaceholderStudentNumber, normalizeNameKey, normalizeAttendanceStudentKey, normalizeStudentNumberKey } from "./masterlist-normalize";
 import { addResultSearch, resultSort, resultPageRows, type ResultPageOptions } from "../lib/result-page";
-import { isMasterlistActiveForSchoolYear, applyMasterlistReconciliation, reconcileAttendanceRow, resolveStudentAgainstMasterlist, upsertMasterlistStudent, reconcileMasterlistForAttendanceUpload, loadMasterlist, syncMasterlistAbsences, type MasterlistCache, type MasterlistProgress } from "./masterlist.service";
+import { isMasterlistActiveForSchoolYear, applyMasterlistReconciliation, reconcileAttendanceRow, resolveStudentAgainstMasterlist, upsertMasterlistStudent, loadMasterlist, syncMasterlistAbsences, type MasterlistCache, type MasterlistProgress } from "./masterlist.service";
 import path from "path";
 import { createHash } from "crypto";
 import { TextDecoder } from "util";
@@ -121,6 +121,7 @@ type SaveRowsInput = {
   isCancelled?: () => boolean;
   /** Commit imported rows before performing expensive derived recalculations. */
   deferDerivedRefresh?: boolean;
+  eventMetadataChanged?: boolean;
 };
 
 type AttendanceImportProgressCallback = (
@@ -2020,6 +2021,7 @@ async function findOrCreateAttendanceEvent(
   client: PoolClient,
   input: AttendanceEventInput | SaveRowsInput | RawImportRow,
   fallbackName = "",
+  onCreated?: () => void,
 ) {
   const eventInput = getEventInput(input);
 
@@ -2120,6 +2122,7 @@ async function findOrCreateAttendanceEvent(
     ],
   );
 
+  onCreated?.();
   return createdResult.rows[0];
 }
 
@@ -3935,9 +3938,11 @@ export async function saveAttendanceRowsWithClient(
     );
   }
 
+  let eventChanged = !!input.eventMetadataChanged;
+  const onEventCreated = () => { eventChanged = true; };
   const defaultEvent =
     !input.rowEventsReviewed && (cleanText(input.eventId) || cleanText(input.eventName))
-      ? await findOrCreateAttendanceEvent(client, input)
+      ? await findOrCreateAttendanceEvent(client, input, "", onEventCreated)
       : existingImport?.event_id
         ? await getAttendanceEventById(client, existingImport.event_id)
         : null;
@@ -4109,7 +4114,7 @@ export async function saveAttendanceRowsWithClient(
         eventStartAt: row.eventStartAt,
         eventEndAt: row.eventEndAt,
         forceCreateEvent: Boolean(row.eventForceCreate),
-      });
+      }, "", onEventCreated);
       if (event && event.school_year_id !== resolvedSchoolYearId) {
         throw createValidationError(`Row ${row.rowNumber} references an event in a different school year.`, 400);
       }
@@ -4122,7 +4127,7 @@ export async function saveAttendanceRowsWithClient(
         eventName: row.eventName,
         eventStartAt: row.eventStartAt ?? input.eventStartAt,
         eventEndAt: row.eventEndAt ?? input.eventEndAt,
-      }, row.eventName);
+      }, row.eventName, onEventCreated);
     }
 
     if (!event) {
@@ -4171,6 +4176,7 @@ export async function saveAttendanceRowsWithClient(
       row,
     );
     savedRecordIds.push(record.id);
+    if (record.school_year_id && row.masterlist_status && row.masterlist_status !== "no_masterlist" && row.masterlist_status !== "unmatched") await upsertMasterlistStudent(client, record.school_year_id, row);
 
     await emitAttendanceImportProgress(input.onProgress, {
       stage: "saving",
@@ -4205,45 +4211,16 @@ export async function saveAttendanceRowsWithClient(
   });
 
   const schoolYearId = importRecord.school_year_id ?? undefined;
-  // Maintenance batches reconcile once per school year after every workbook is written.
-  const hasMasterlist = schoolYearId && !maintenance
-    ? await reconcileMasterlistForAttendanceUpload(client, schoolYearId, masterlistCache)
-    : false;
-  // Exempt-only imports do not enter the existing post-commit refresh. A masterlist
-  // import still reconciles existing students and rebuilds this term in that case.
-  const scopedSync = hasMasterlist && schoolYearId && (!input.deferDerivedRefresh || (fullyExempt && !maintenance))
-    ? await syncMasterlistAbsences(client, schoolYearId)
-    : null;
-  const synced = scopedSync ?? (input.deferDerivedRefresh || fullyExempt
-    ? { fines: [] as FineRecord[] }
-    : await syncAbsencesForAttendanceRecordIds(client, savedRecordIds));
   const savedRecords = await listRecordsByIds(client, savedRecordIds);
-
-  if (hasMasterlist && schoolYearId && (!input.deferDerivedRefresh || (fullyExempt && !maintenance))) {
-    await refreshDerivedAttendanceResultsForSchoolYearsWithClient(client, [schoolYearId]);
-  } else if (!input.deferDerivedRefresh && !fullyExempt) {
+  const hasMasterlist = schoolYearId && (await loadMasterlist(client, schoolYearId, masterlistCache)).rows.length > 0;
+  const synced = { fines: [] as FineRecord[] };
+  let distinctFinalResults = 0;
+  if (!input.deferDerivedRefresh && (savedRecords.length || eventChanged)) {
+    if (hasMasterlist && schoolYearId) synced.fines = (await syncMasterlistAbsences(client, schoolYearId)).fines;
+    else if (savedRecords.length) synced.fines = (await syncAbsencesForAttendanceRecordIds(client, savedRecordIds)).fines;
     await processAttendanceChangeWithClient(client, { schoolYearIds: [schoolYearId], reason: "attendance_import" });
+    distinctFinalResults = await countCommittedFinalResults(client, importId, savedRecords);
   }
-
-  const normalizedStudentIds = Array.from(
-    new Set(rowsToSave.map((row) => cleanText(row.studentId).toLowerCase()).filter(Boolean)),
-  );
-  const distinctFinalResults = !input.deferDerivedRefresh && normalizedStudentIds.length
-    ? Number(
-        (
-          await client.query<{ count: string }>(
-            `
-              SELECT COUNT(*)::TEXT AS count
-              FROM attendance_final_results afr
-              WHERE afr.school_year_id IS NOT DISTINCT FROM $1::uuid
-                AND LOWER(TRIM(afr.student_id)) = ANY($2::text[])
-                AND ${getAttendanceFinalResultVisibilitySql("afr")}
-            `,
-            [schoolYearId ?? null, normalizedStudentIds],
-          )
-        ).rows[0]?.count ?? 0,
-      )
-    : 0;
   const finalStageCounts = {
     ...stageCounts,
     saved: savedRecords.length,
@@ -4279,32 +4256,32 @@ export async function saveAttendanceRowsWithClient(
     event: defaultEvent,
     savedRecords,
     createdFines: synced.fines,
+    eventChanged,
     reconciliation,
   };
 }
 
-export async function planCommittedImportMaintenance(client:PoolClient,imports:SavedAttendanceImportResult[],onProgress?: (progress: MasterlistProgress) => void) {
+export async function planCommittedImportMaintenance(client:PoolClient,imports:SavedAttendanceImportResult[],_onProgress?: (progress: MasterlistProgress) => void) {
   const masterlistCache: MasterlistCache = new Map();
   const scopes:MaintenanceRefreshScope[]=[];
   const schoolYears=new Set<string|null>();
   const masterlistYears=new Map<string,AttendanceRecord[]>();
   const legacyStudents=new Set<string>();
+  const fullYears=new Set<string>();
   for(const imported of imports){
     const record=(await client.query<{school_year_id:string|null}>("SELECT school_year_id FROM attendance_imports WHERE id=$1 AND deleted_at IS NULL",[imported.importId])).rows[0];
     if(!record)throw createValidationError("Saved attendance import no longer exists.",404);
     const schoolYearId=record.school_year_id;
+    if(!imported.savedRecords.length&&!imported.eventChanged)continue;
     if(schoolYearId && (await loadMasterlist(client,schoolYearId,masterlistCache)).rows.length){
       let savedRecords=masterlistYears.get(schoolYearId);
       if(!savedRecords){
         savedRecords=[];
         masterlistYears.set(schoolYearId,savedRecords);
-        onProgress?.({ stage: "reconciling_records", percent: 0, message: "Reconciling saved workbooks with the school-year masterlist..." });
-        await reconcileMasterlistForAttendanceUpload(client,schoolYearId,masterlistCache,onProgress);
       }
-      // The global reconciliation may update the source record snapshots.
-      imported.savedRecords = await listRecordsByIds(client, imported.savedRecords.map(row => row.id));
+      if(imported.eventChanged)fullYears.add(schoolYearId);
       for(const saved of imported.savedRecords)savedRecords.push(saved);
-    } else if(imported.savedRecords.length){
+    } else if(imported.savedRecords.length || imported.eventChanged){
       const keys=await getAttendanceRecordEventRosterCollegeKeys(client,imported.savedRecords.map(row=>row.id));
       for(const id of await getAttendanceStudentIdsByEventRosterCollegeKeys(client,keys))legacyStudents.add(id);
       schoolYears.add(schoolYearId);
@@ -4314,7 +4291,7 @@ export async function planCommittedImportMaintenance(client:PoolClient,imports:S
     const keys=await getAttendanceRecordEventRosterCollegeKeys(client,savedRecords.map(row=>row.id));
     // The helper retains null college keys as empty strings and excludes
     // unattached records; neither can safely define a complete event roster.
-    if(savedRecords.length && (!keys.length || keys.some(key=>!key) || savedRecords.some(row=>!row.event_id))){
+    if(fullYears.has(schoolYearId) || (savedRecords.length && (!keys.length || keys.some(key=>!key) || savedRecords.some(row=>!row.event_id)))){
       const ids=(await client.query<{student_id:string}>(`SELECT student_number AS student_id FROM student_masterlist WHERE school_year_id=$1 UNION SELECT DISTINCT ar.student_id FROM attendance_records ar WHERE school_year_id=$1 AND ${getAttendanceRecordVisibilitySql("ar")} AND ar.masterlist_status IS DISTINCT FROM 'unmatched'`,[schoolYearId])).rows.map(r=>r.student_id);
       scopes.push({schoolYearId,studentIds:uniqueCleanTextValues(ids),scopeFines:true});
     } else {
@@ -4330,15 +4307,16 @@ export async function planCommittedImportMaintenance(client:PoolClient,imports:S
   for(const schoolYearId of schoolYears)scopes.push({schoolYearId});
   return scopes;
 }
+async function countCommittedFinalResults(client:PoolClient,importId:string,records:AttendanceRecord[]) {
+  const keys=[...new Set(records.map(row=>cleanText(row.student_id).toLowerCase()).filter(Boolean))];
+  if(!keys.length)return 0;
+  const counts=await client.query<{count:string}>(`SELECT COUNT(*)::TEXT AS count FROM attendance_final_results afr WHERE afr.school_year_id IS NOT DISTINCT FROM (SELECT school_year_id FROM attendance_imports WHERE id=$1) AND LOWER(TRIM(afr.student_id))=ANY($2::text[]) AND ${getAttendanceFinalResultVisibilitySql("afr")}`,[importId,keys]);
+  return Number(counts.rows[0]?.count??0);
+}
 export async function finishCommittedImportMaintenance(client:PoolClient,imports:SavedAttendanceImportResult[],fines:FineRecord[]) {
   for(const imported of imports){
-    const ids=imported.savedRecords.map(row=>row.id);
-    imported.createdFines=filterAttendanceFinesByRecordIds(fines,ids);
-    const keys=[...new Set(imported.savedRecords.map(row=>cleanText(row.student_id).toLowerCase()).filter(Boolean))];
-    if(keys.length){
-      const counts=await client.query<{count:string}>(`SELECT COUNT(*)::TEXT AS count FROM attendance_final_results afr WHERE afr.school_year_id IS NOT DISTINCT FROM (SELECT school_year_id FROM attendance_imports WHERE id=$1) AND LOWER(TRIM(afr.student_id))=ANY($2::text[]) AND ${getAttendanceFinalResultVisibilitySql("afr")}`,[imported.importId,keys]);
-      imported.reconciliation.stageCounts.distinctFinalResults=Number(counts.rows[0]?.count??0);
-    }
+    imported.createdFines=filterAttendanceFinesByRecordIds(fines,imported.savedRecords.map(row=>row.id));
+    imported.reconciliation.stageCounts.distinctFinalResults=await countCommittedFinalResults(client,imported.importId,imported.savedRecords);
   }
 }
 /**
@@ -4353,7 +4331,7 @@ async function finalizeCommittedAttendanceImports(
   // A zero-record import is complete as soon as its import metadata commits.
   // Rebuilding an entire school year for exempt-only workbooks is unnecessary
   // and may keep Repository Sync waiting even though no attendance was changed.
-  const importsWithAttendance = imports.filter((item) => item.savedRecords.length > 0);
+  const importsWithAttendance = imports.filter((item) => item.savedRecords.length > 0 || item.eventChanged);
   if (!importsWithAttendance.length) return [];
   // The imported rows have already committed. Report recalculation separately:
   // reaching the last file is not the same as completing the whole import.
@@ -4373,54 +4351,22 @@ async function finalizeCommittedAttendanceImports(
       await client.query("SELECT set_config('statement_timeout', $1, true)", [`${durationMs}ms`]);
       await lockAttendanceAbsenceSync(client);
 
-      const schoolYears = new Set<string | null>();
-      const importSchoolYears = new Map<string, string | null>();
-      const masterlistCache: MasterlistCache = new Map();
-      const masterlistSynced = new Map<string, FineRecord[]>();
-      for (const [index, imported] of importsWithAttendance.entries()) {
-        await reportSync(94, `Synchronizing absences and fines (${index + 1} of ${importsWithAttendance.length} imports)...`);
-        const result = await client.query<{ school_year_id: string | null }>(
-          "SELECT school_year_id FROM attendance_imports WHERE id = $1 AND deleted_at IS NULL",
-          [imported.importId],
-        );
-        const schoolYearId = result.rows[0]?.school_year_id ?? null;
-        schoolYears.add(schoolYearId);
-        importSchoolYears.set(imported.importId, schoolYearId);
-        if (schoolYearId && (await loadMasterlist(client, schoolYearId, masterlistCache)).rows.length) {
-          let fines = masterlistSynced.get(schoolYearId);
-          if (!fines) {
-            fines = (await syncMasterlistAbsences(client, schoolYearId)).fines;
-            masterlistSynced.set(schoolYearId, fines);
-          }
-          imported.createdFines = filterAttendanceFinesByRecordIds(fines, imported.savedRecords.map(record => record.id));
-        } else {
-          const synced = await syncAbsencesForAttendanceRecordIds(
-            client, imported.savedRecords.map((record) => record.id),
-          );
-          imported.createdFines = synced.fines;
+      const scopes=await planCommittedImportMaintenance(client,importsWithAttendance);
+      const fines=new Map<string,FineRecord>();
+      for(const scope of scopes){
+        const schoolYearId=scope.schoolYearId??undefined;
+        const ids=scope.studentIds??[];
+        await reportSync(94,"Synchronizing affected student absences and fines...");
+        for(let offset=0;offset<ids.length;offset+=25){
+          const synced=await syncAbsencesForStudents(client,ids.slice(offset,offset+25),schoolYearId,scope.scopeFines,true);
+          for(const fine of synced.fines)fines.set(fine.id,fine);
+        }
+        if(!scope.skipRefresh){
+          await reportSync(95,"Refreshing affected final attendance and penalties...");
+          await processAttendanceChangeWithClient(client,{schoolYearIds:[schoolYearId],...(scope.studentKeysOnly?{studentIds:ids}:{}),reason:"committed_import"});
         }
       }
-
-      // Refresh each affected school year once, even with multiple files.
-      for (const schoolYearId of schoolYears) {
-        const scope = schoolYearId ?? undefined;
-        await reportSync(95, "Rebuilding final attendance results for the affected school year...");
-        await processAttendanceChangeWithClient(client, { schoolYearIds: [scope], reason: "committed_import" });
-      }
-
-      await reportSync(98, "Verifying saved attendance and calculation results...");
-      for (const imported of importsWithAttendance) {
-        const studentKeys = Array.from(new Set(imported.savedRecords
-          .map((record) => cleanText(record.student_id).toLowerCase()).filter(Boolean)));
-        if (!studentKeys.length) continue;
-        const counts = await client.query<{ count: string }>(`
-          SELECT COUNT(*)::TEXT AS count FROM attendance_final_results afr
-          WHERE afr.school_year_id IS NOT DISTINCT FROM $1::uuid
-            AND LOWER(TRIM(afr.student_id)) = ANY($2::text[])
-            AND ${getAttendanceFinalResultVisibilitySql("afr")}
-        `, [importSchoolYears.get(imported.importId) ?? null, studentKeys]);
-        imported.reconciliation.stageCounts.distinctFinalResults = Number(counts.rows[0]?.count ?? 0);
-      }
+      await finishCommittedImportMaintenance(client,importsWithAttendance,[...fines.values()]);
     });
     await reportSync(99, "Attendance and final results synchronized. Finishing import...");
     return [];
@@ -4669,6 +4615,7 @@ export async function savePreparedAttendanceFilesWithClient(client:PoolClient,pr
           }
         }
 
+        const originalEvent = selectedEvent;
         if (selectedEvent) {
           selectedEvent = await applyAttendanceMergeMetadataChoice(
             client,
@@ -4680,6 +4627,7 @@ export async function savePreparedAttendanceFilesWithClient(client:PoolClient,pr
 
         const input: SaveRowsInput = {
           ...option,
+          eventMetadataChanged: !!originalEvent && !!selectedEvent && (originalEvent.name !== selectedEvent.name || String(originalEvent.event_start_at) !== String(selectedEvent.event_start_at) || String(originalEvent.event_end_at) !== String(selectedEvent.event_end_at)),
           uploadedBy: option.uploadedBy,
           schoolYearId:
             (selectedEvent?.school_year_id ?? detectedSchoolYearId) || undefined,

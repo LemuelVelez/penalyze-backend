@@ -5,6 +5,7 @@ process.on("uncaughtException", error => console.error("Uncaught exception:", er
 import * as maintenanceJobs from "./controller/maintenance-jobs.controller";
 import { recoverMaintenanceJobs, recoverCommittedRequestReview, recoverPendingDerivedRefresh } from "./services/maintenance-jobs.service";
 import { recoverApprovedAttendanceRequests } from "./services/attendance-requests.service";
+import * as discrepancies from "./controller/attendance-discrepancy.controller";
 import * as masterlist from "./controller/masterlist.controller";
 import express, { NextFunction, Request, Response } from "express";
 import multer from "multer";
@@ -359,6 +360,13 @@ app.post("/api/masterlist/reconcile", requireAuth, requireAdmin, masterlist.reco
 app.post("/api/masterlist/reconcile/progress", requireAuth, requireAdmin, masterlist.reconcileWithProgress);
 app.delete("/api/masterlist", requireAuth, requireAdmin, masterlist.remove);
 app.get("/api/attendance/final-attendance", requireAuth, requireAdmin, masterlist.finalAttendance);
+app.get("/api/attendance/discrepancies", requireAuth, requireAdmin, discrepancies.list);
+app.post("/api/attendance/discrepancies/resolve", requireAuth, requireAdmin, discrepancies.resolve);
+app.post("/api/attendance/discrepancies/resolve-recommended", requireAuth, requireAdmin, discrepancies.recommended);
+app.post("/api/attendance/discrepancies/review", requireAuth, requireAdmin, discrepancies.review);
+app.delete("/api/attendance/discrepancies/review", requireAuth, requireAdmin, discrepancies.reopen);
+app.post("/api/attendance/discrepancies/scan-files", requireAuth, requireAdmin, rateLimit("attendance:discrepancy-scan", 6, 60, (req) => (req as typeof req & { user?: { sub: string } }).user?.sub || clientIp(req)), attendanceBatchUpload, discrepancies.scanFiles);
+app.post("/api/attendance/discrepancies/scan-repository", requireAuth, requireAdmin, rateLimit("attendance:discrepancy-scan", 6, 60, (req) => (req as typeof req & { user?: { sub: string } }).user?.sub || clientIp(req)), discrepancies.scanRepository);
 app.get("/api/attendance/final-attendance/unmatched", requireAuth, requireAdmin, masterlist.finalAttendanceUnmatched);
 app.get("/api/attendance/final-attendance/corrected", requireAuth, requireAdmin, masterlist.finalAttendanceCorrected);
 app.post("/api/masterlist/reassign", requireAuth, requireAdmin, masterlist.reassign);

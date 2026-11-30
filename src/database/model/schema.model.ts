@@ -8,6 +8,7 @@ export const TABLES = {
   attendanceEvents: "attendance_events",
   attendanceEventCollegeVerifications: "attendance_event_college_verifications",
   attendanceImports: "attendance_imports",
+  attendanceDiscrepancyReviews: "attendance_discrepancy_reviews",
   attendanceRecords: "attendance_records",
   attendanceFinalResults: "attendance_final_results",
   calculationResults: "calculation_results",
@@ -393,7 +394,7 @@ export type StudentMasterlistImportRecord = {
 
 export type ParsedAttendanceRow = AttendanceImportInput & {
   masterlist_status?: MasterlistStatus;
-  masterlist_original?: { studentId: string; name: string; college?: string; program?: string; yearLevel?: string; reconciledStudentNumber?: string };
+  masterlist_original?: { studentId: string; name: string; college?: string; program?: string; yearLevel?: string; reconciledStudentNumber?: string; discrepancyReopened?: boolean };
   // Derived by the server from reviewed row assignments; never trusted from the source workbook.
   eventForceCreate?: boolean;
   rowNumber: number;
@@ -490,6 +491,7 @@ export type SavedAttendanceImportResult = AttendancePreviewResult & {
   createdFines: FineRecord[];
   reconciliation: AttendanceImportReconciliation;
   syncWarnings?: string[];
+  eventChanged?: boolean;
 };
 
 export const ACCEPTED_ATTENDANCE_EXTENSIONS = [
