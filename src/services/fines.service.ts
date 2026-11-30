@@ -26,16 +26,12 @@ import {
   processAttendanceChangeWithClient,
   bumpDerivedResultVersionWithClient,
   lockManualAttendanceTransaction,
+  planScopedStudentRefreshKeys,
   refreshPenaltyResultsForSchoolYearWithClient,
 } from "./attendance.service";
 
 export const ZERO_ATTENDANCE_REMARK =
   "Zero attendance registration from landing page.";
-
-export type DeletedPenaltyResultsResult = {
-  deletedCount: number;
-  deletedRecords: PenaltyResultRecord[];
-};
 
 type ZeroAttendanceFineInput = {
   schoolYearId?: string | null;
@@ -63,12 +59,6 @@ function validatePenaltyInput(noOfAbsences: number, prescribedPenalty: string) {
 function cleanOptionalText(value: unknown) {
   const cleanValue = String(value ?? "").trim();
   return cleanValue || null;
-}
-
-function uniqueCleanTextValues(values: Array<string | null | undefined>) {
-  return Array.from(
-    new Set(values.map((value) => String(value ?? "").trim()).filter(Boolean)),
-  );
 }
 
 function getFineTableColumnsSql(alias: string) {
@@ -728,6 +718,8 @@ export async function listPenaltyResults(
     `
       SELECT
         pr.*,
+        adj.action AS adjustment_action,
+        adj.reason AS adjustment_reason,
         COALESCE(
           NULLIF(TRIM(afr.college), ''),
           NULLIF(TRIM(mar.college), ''),
@@ -742,6 +734,7 @@ export async function listPenaltyResults(
         COALESCE(manual_event.event_start_at, afr.latest_scanned_at) AS event_start_at,
         COALESCE(manual_event.event_end_at, afr.latest_scanned_at) AS event_end_at
       FROM penalty_results pr
+      LEFT JOIN penalty_result_adjustments adj ON adj.id = pr.adjustment_id AND adj.revoked_at IS NULL
       LEFT JOIN attendance_final_results afr
         ON pr.source_table = 'attendance_final_results'
         AND afr.id = pr.source_record_id
@@ -1005,110 +998,62 @@ export async function refreshPenaltyResults(
   });
 }
 
-export async function updatePenaltyResult(
-  id: string,
-  input: {
-    studentId?: string;
-    name?: string;
-    noOfAbsences?: number;
-    prescribedPenalty?: string;
-  },
-) {
-  const studentId = cleanOptionalText(input.studentId);
-  const name = cleanOptionalText(input.name);
-  const noOfAbsences = Number(input.noOfAbsences ?? 0);
-  const prescribedPenalty = cleanOptionalText(input.prescribedPenalty);
+type PenaltyAdjustmentInput = { action: "waive" | "override_penalty"; prescribedPenalty?: string; reason: string };
 
-  if (!Number.isInteger(noOfAbsences) || noOfAbsences < 0) {
-    throw new Error("No. of absences must be a whole number.");
-  }
-
-  if (!prescribedPenalty && noOfAbsences > 0) {
-    throw new Error("Prescribed penalty is required.");
-  }
-
-  const matchedPenalty =
-    noOfAbsences > 0 ? await getPenaltyByAbsences(noOfAbsences) : null;
-
-  const result = await query<PenaltyResultRecord>(
-    `
-      UPDATE penalty_results
-      SET student_id = COALESCE($2, student_id),
-          name = COALESCE($3, name),
-          no_of_absences = $4,
-          penalty_id = $5,
-          prescribed_penalty = COALESCE($6, prescribed_penalty),
-          updated_at = NOW()
-      WHERE id = $1
-      RETURNING *
-    `,
-    [
-      id,
-      studentId,
-      name,
-      noOfAbsences,
-      matchedPenalty?.id ?? null,
-      prescribedPenalty ?? matchedPenalty?.prescribed_penalty ?? null,
-    ],
-  );
-
-  if (!result.rows[0]) {
-    throw new Error("Penalty result not found.");
-  }
-
-  return result.rows[0];
+function penaltyAdjustmentError(message: string, statusCode: number) {
+  return Object.assign(new Error(message), { statusCode, expose: true });
 }
 
-export async function deletePenaltyResultsByIds(
-  ids: string[],
-): Promise<DeletedPenaltyResultsResult> {
-  const uniqueIds = uniqueCleanTextValues(ids);
-
-  if (!uniqueIds.length) {
-    return {
-      deletedCount: 0,
-      deletedRecords: [],
-    };
-  }
-
-  const result = await query<PenaltyResultRecord>(
-    `
-      DELETE FROM penalty_results
-      WHERE id = ANY($1::uuid[])
-      RETURNING *
-    `,
-    [uniqueIds],
-  );
-
-  return {
-    deletedCount: result.rows.length,
-    deletedRecords: result.rows,
-  };
+async function lockPenaltyAdjustmentTarget(client: PoolClient, id: string) {
+  await lockManualAttendanceTransaction(client);
+  const { rows } = await client.query<PenaltyResultRecord>("SELECT * FROM penalty_results WHERE id = $1 FOR UPDATE", [id]);
+  const row = rows[0];
+  if (!row) throw penaltyAdjustmentError("Penalty result not found.", 404);
+  if (!row.school_year_id) throw penaltyAdjustmentError("Assign the result to a school year before adjusting it.", 409);
+  return { row, schoolYearId: row.school_year_id, studentKey: row.student_id.trim().toLowerCase() };
 }
 
-export async function deletePenaltyResultsBySchoolYear(
-  schoolYearId: string,
-): Promise<DeletedPenaltyResultsResult> {
-  const scopedSchoolYearId = cleanOptionalText(schoolYearId);
+async function refreshAdjustedPenalty(client: PoolClient, schoolYearId: string, studentKey: string) {
+  const keys = await planScopedStudentRefreshKeys(client, schoolYearId, [studentKey]);
+  await refreshPenaltyResultsForSchoolYearWithClient(client, schoolYearId, undefined, keys ?? undefined);
+  await bumpDerivedResultVersionWithClient(client, schoolYearId, false);
+  const { rows } = await client.query<PenaltyResultRecord>(`
+    SELECT pr.*, adj.action AS adjustment_action, adj.reason AS adjustment_reason
+    FROM penalty_results pr
+    LEFT JOIN penalty_result_adjustments adj ON adj.id = pr.adjustment_id AND adj.revoked_at IS NULL
+    WHERE pr.school_year_id = $1 AND LOWER(TRIM(pr.student_id)) = $2`, [schoolYearId, studentKey]);
+  if (!rows[0]) throw penaltyAdjustmentError("Penalty result no longer has a backing attendance result.", 409);
+  return rows[0];
+}
 
-  if (!scopedSchoolYearId) {
-    return {
-      deletedCount: 0,
-      deletedRecords: [],
-    };
-  }
+export async function createPenaltyResultAdjustment(id: string, input: PenaltyAdjustmentInput, actorId?: string) {
+  return withTransaction(async client => {
+    const { row, schoolYearId, studentKey } = await lockPenaltyAdjustmentTarget(client, id);
+    const revoked = await client.query<{ action: string }>(`
+      UPDATE penalty_result_adjustments SET revoked_at = NOW(), revoked_by = $3
+      WHERE school_year_id = $1 AND student_key = $2 AND revoked_at IS NULL RETURNING action`,
+      [schoolYearId, studentKey, actorId ?? null]);
+    await client.query(`INSERT INTO penalty_result_adjustments (school_year_id, student_key, action, prescribed_penalty, reason, created_by)
+      VALUES ($1, $2, $3, $4, $5, $6)`, [schoolYearId, studentKey, input.action,
+      input.action === "override_penalty" ? input.prescribedPenalty?.trim() : null, input.reason.trim(), actorId ?? null]);
+    if (input.action === "waive" || revoked.rows.some(item => item.action === "waive")) {
+      await client.query("UPDATE penalty_results SET status = $2, updated_at = NOW() WHERE id = $1", [row.id, input.action === "waive" ? "waived" : "unpaid"]);
+    }
+    return refreshAdjustedPenalty(client, schoolYearId, studentKey);
+  });
+}
 
-  const result = await query<PenaltyResultRecord>(
-    `
-      DELETE FROM penalty_results
-      WHERE school_year_id = $1
-      RETURNING *
-    `,
-    [scopedSchoolYearId],
-  );
-
-  return {
-    deletedCount: result.rows.length,
-    deletedRecords: result.rows,
-  };
+export async function revokePenaltyResultAdjustment(id: string, adjustmentId: string, actorId?: string) {
+  return withTransaction(async client => {
+    const { row, schoolYearId, studentKey } = await lockPenaltyAdjustmentTarget(client, id);
+    const revoked = await client.query<{ action: string }>(`
+      UPDATE penalty_result_adjustments SET revoked_at = NOW(), revoked_by = $4
+      WHERE id = $1 AND school_year_id = $2 AND student_key = $3 AND revoked_at IS NULL RETURNING action`,
+      [adjustmentId, schoolYearId, studentKey, actorId ?? null]);
+    if (!revoked.rows[0]) throw penaltyAdjustmentError("Active adjustment not found.", 404);
+    if (revoked.rows[0].action === "waive") {
+      await client.query("UPDATE penalty_results SET status = 'unpaid', updated_at = NOW() WHERE id = $1", [row.id]);
+    }
+    return refreshAdjustedPenalty(client, schoolYearId, studentKey);
+  });
 }

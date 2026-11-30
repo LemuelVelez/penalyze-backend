@@ -9,7 +9,7 @@ import { normalizeAttendanceStudentKey, normalizeStudentNumberKey, normalizeName
 
 const bad = (message: string) => Object.assign(new Error(message), { statusCode: 400, expose: true });
 export type MasterlistProgress = {
-  stage: "parsing" | "saving_masterlist" | "reconciling_records" | "remapping_overrides" | "updating_students" | "syncing_absences" | "refreshing_final_results" | "refreshing_calculations" | "refreshing_penalties" | "finalizing";
+  stage: "parsing" | "saving_masterlist" | "reconciling_records" | "remapping_overrides" | "updating_students" | "syncing_absences" | "refreshing_final_results" | "refreshing_penalties" | "finalizing";
   percent: number;
   message: string;
   table?: string;
@@ -321,7 +321,7 @@ function reconciliationStage(phase: string): MasterlistProgress["stage"] {
   if (phase === "update_students") return "updating_students";
   if (phase === "sync_absences") return "syncing_absences";
   if (phase === "refresh_final_results") return "refreshing_final_results";
-  if (phase === "refresh_calculations") return "refreshing_calculations";
+  if (phase === "refresh_calculations") return "refreshing_penalties";
   if (phase === "refresh_penalties") return "refreshing_penalties";
   return "finalizing";
 }

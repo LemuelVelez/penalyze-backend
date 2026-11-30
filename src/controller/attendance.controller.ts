@@ -16,8 +16,6 @@ import {
   deleteEventExemptionsByIds,
   deleteEventYearLevelExemption,
   deleteEventYearLevelExemptionsBulk,
-  deleteAttendanceFinalResultsByIds,
-  deleteAttendanceFinalResultsBySchoolYear,
   deleteAttendanceImport,
   deleteAttendanceImports,
   getAttendanceImportDeleteImpact,
@@ -1641,67 +1639,6 @@ export async function purgeImport(
     const result = await purgeAttendanceImport(importId);
     res.json({
       message: "Attendance import permanently purged.",
-      data: result,
-    });
-  } catch (error) {
-    next(error);
-  }
-}
-
-export async function deleteFinalResult(
-  req: Request,
-  res: Response,
-  next: NextFunction,
-) {
-  try {
-    const id = getRouteParam(req, "id");
-
-    if (!id) {
-      res
-        .status(400)
-        .json({ message: "Final attendance result ID is required." });
-      return;
-    }
-
-    const result = await deleteAttendanceFinalResultsByIds([id]);
-    const record = result.deletedRecords[0];
-
-    if (!record) {
-      res.status(404).json({ message: "Final attendance result not found." });
-      return;
-    }
-
-    res.json({
-      message: "Final attendance result deleted successfully.",
-      data: record,
-    });
-  } catch (error) {
-    next(error);
-  }
-}
-
-export async function deleteFinalResults(
-  req: Request,
-  res: Response,
-  next: NextFunction,
-) {
-  try {
-    const ids = getRequestRecordIds(req);
-    const schoolYearId = getRequestSchoolYearId(req);
-
-    if (!ids.length && !schoolYearId) {
-      res.status(400).json({
-        message: "Final attendance result IDs or school year ID are required.",
-      });
-      return;
-    }
-
-    const result = ids.length
-      ? await deleteAttendanceFinalResultsByIds(ids)
-      : await deleteAttendanceFinalResultsBySchoolYear(schoolYearId);
-
-    res.json({
-      message: "Final attendance results deleted successfully.",
       data: result,
     });
   } catch (error) {

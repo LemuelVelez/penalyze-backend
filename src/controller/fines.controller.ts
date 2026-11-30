@@ -4,8 +4,6 @@ import { NextFunction, Request, Response } from "express";
 
 import {
   deletePenalty as deletePenaltyRecord,
-  deletePenaltyResultsByIds,
-  deletePenaltyResultsBySchoolYear,
   getFineSummary,
   getPenaltyResultAbsentEvents,
   listPenaltyResultColleges,
@@ -17,7 +15,8 @@ import {
   registerZeroAttendanceFine as registerZeroAttendanceFineRecord,
   seedDefaultPenalties,
   updatePenalty as updatePenaltyRecord,
-  updatePenaltyResult,
+  createPenaltyResultAdjustment,
+  revokePenaltyResultAdjustment,
   upsertPenalty
 } from "../services/fines.service";
 
@@ -44,49 +43,12 @@ function parseImportIds(value: unknown) {
   );
 }
 
-function parseRecordIds(value: unknown) {
-  const values = Array.isArray(value) ? value : [value];
-
-  return Array.from(
-    new Set(
-      values
-        .flatMap((item) => String(item ?? "").split(","))
-        .map((item) => item.trim())
-        .filter(Boolean),
-    ),
-  );
-}
-
-function getRequestRecordIds(req: Request) {
-  return parseRecordIds(
-    req.body?.recordIds ??
-      req.body?.ids ??
-      req.query.recordIds ??
-      req.query.ids,
-  );
-}
-
-function getRequestSchoolYearId(req: Request) {
-  return String(req.body?.schoolYearId ?? req.body?.school_year_id ?? req.query.schoolYearId ?? "")
-    .trim();
-}
-
 function getPenaltyPayload(req: Request) {
   return {
     noOfAbsences: Number(req.body?.noOfAbsences ?? req.body?.no_of_absences),
     prescribedPenalty: String(req.body?.prescribedPenalty ?? req.body?.prescribed_penalty ?? "").trim()
   };
 }
-
-function getPenaltyResultPayload(req: Request) {
-  return {
-    studentId: String(req.body?.studentId ?? req.body?.student_id ?? "").trim(),
-    name: String(req.body?.name ?? "").trim(),
-    noOfAbsences: Number(req.body?.noOfAbsences ?? req.body?.no_of_absences ?? 0),
-    prescribedPenalty: String(req.body?.prescribedPenalty ?? req.body?.prescribed_penalty ?? "").trim(),
-  };
-}
-
 
 function getZeroAttendancePayload(req: Request) {
   return {
@@ -266,65 +228,34 @@ export async function refreshPenaltyResultRows(req: Request, res: Response, next
 }
 
 
-export async function updatePenaltyResultRow(req: Request, res: Response, next: NextFunction) {
+const adjustmentUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+export async function createPenaltyAdjustment(req: Request, res: Response, next: NextFunction) {
   try {
     const id = getRouteParam(req, "id");
-
-    if (!id) {
-      res.status(400).json({ message: "Penalty result ID is required." });
+    const { action, prescribedPenalty, reason } = req.body ?? {};
+    if (!id || !adjustmentUuid.test(id) || !["waive", "override_penalty"].includes(action) ||
+      typeof reason !== "string" || reason.trim().length < 3 ||
+      (action === "override_penalty" && (typeof prescribedPenalty !== "string" || !prescribedPenalty.trim()))) {
+      res.status(400).json({ message: "Valid penalty result, action, reason and override text are required." });
       return;
     }
-
-    const row = await updatePenaltyResult(id, getPenaltyResultPayload(req));
-    res.json({ message: "Penalty result updated.", data: row });
-  } catch (error) {
-    next(error);
-  }
+    const data = await createPenaltyResultAdjustment(id, { action, prescribedPenalty, reason }, (req as AuthenticatedRequest).user?.sub);
+    res.json({ data });
+  } catch (error) { next(error); }
 }
 
-export async function deletePenaltyResultRow(req: Request, res: Response, next: NextFunction) {
+export async function revokePenaltyAdjustment(req: Request, res: Response, next: NextFunction) {
   try {
     const id = getRouteParam(req, "id");
-
-    if (!id) {
-      res.status(400).json({ message: "Penalty result ID is required." });
+    const adjustmentId = getRouteParam(req, "adjustmentId");
+    if (!id || !adjustmentId || !adjustmentUuid.test(id) || !adjustmentUuid.test(adjustmentId)) {
+      res.status(400).json({ message: "Valid penalty result and adjustment IDs are required." });
       return;
     }
-
-    const result = await deletePenaltyResultsByIds([id]);
-    const row = result.deletedRecords[0];
-
-    if (!row) {
-      res.status(404).json({ message: "Penalty result not found." });
-      return;
-    }
-
-    res.json({ message: "Penalty result deleted.", data: row });
-  } catch (error) {
-    next(error);
-  }
-}
-
-export async function deletePenaltyResultRows(req: Request, res: Response, next: NextFunction) {
-  try {
-    const ids = getRequestRecordIds(req);
-    const schoolYearId = getRequestSchoolYearId(req);
-
-    if (!ids.length && !schoolYearId) {
-      res.status(400).json({
-        message: "Penalty result IDs or school year ID are required.",
-      });
-      return;
-    }
-
-    const result = ids.length
-      ? await deletePenaltyResultsByIds(ids)
-      : await deletePenaltyResultsBySchoolYear(schoolYearId);
-
-    res.json({ message: "Penalty results deleted.", data: result });
-  } catch (error) {
-    next(error);
-  }
+    const data = await revokePenaltyResultAdjustment(id, adjustmentId, (req as AuthenticatedRequest).user?.sub);
+    res.json({ data });
+  } catch (error) { next(error); }
 }
 
 export async function summary(req: Request, res: Response, next: NextFunction) {

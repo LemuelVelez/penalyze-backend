@@ -1,5 +1,5 @@
 import { isPlaceholderStudentNumber, normalizeNameKey, normalizeAttendanceStudentKey, normalizeStudentNumberKey } from "./masterlist-normalize";
-import { applyMasterlistReconciliation, reconcileAttendanceRow, resolveStudentAgainstMasterlist, upsertMasterlistStudent, reconcileMasterlistForAttendanceUpload, loadMasterlist, syncMasterlistAbsences, type MasterlistCache, type MasterlistProgress } from "./masterlist.service";
+import { isMasterlistActiveForSchoolYear, applyMasterlistReconciliation, reconcileAttendanceRow, resolveStudentAgainstMasterlist, upsertMasterlistStudent, reconcileMasterlistForAttendanceUpload, loadMasterlist, syncMasterlistAbsences, type MasterlistCache, type MasterlistProgress } from "./masterlist.service";
 import path from "path";
 import { createHash } from "crypto";
 import { TextDecoder } from "util";
@@ -168,11 +168,6 @@ const ATTENDANCE_IMPORT_RETENTION_DAYS =
   configuredAttendanceImportRetentionDays > 0
     ? Math.max(1, Math.floor(configuredAttendanceImportRetentionDays))
     : 30;
-
-export type DeletedAttendanceFinalResultsResult = {
-  deletedCount: number;
-  deletedRecords: AttendanceFinalResultRecord[];
-};
 
 export type AttendanceFinalResultProfileField =
   | "studentId"
@@ -2859,9 +2854,11 @@ export async function bumpDerivedResultVersionWithClient(client: PoolClient, sch
   `, [schoolYearId ?? null, clearRefresh]);
 }
 
+type PenaltyIdentityChange = { schoolYearId: string | null; from: string; to: string };
+
 export async function processAttendanceChangeWithClient(
   client: PoolClient,
-  input: { schoolYearIds: Array<string | null | undefined>; studentIds?: string[]; reason: string },
+  input: { schoolYearIds: Array<string | null | undefined>; studentIds?: string[]; reason: string; penaltyIdentityChange?: PenaltyIdentityChange },
   onProgress?: (progress: DerivedAttendanceRefreshProgress) => void,
 ): Promise<void> {
   // A null scope historically means all years (including unassigned legacy rows).
@@ -2880,7 +2877,7 @@ export async function processAttendanceChangeWithClient(
     });
     if (keys && schoolYearId) await finishMasterlistDerivedRefresh(client, schoolYearId, "attendance_final_results");
     onProgress?.({ ...progressBase, stage: "refreshing_penalties" });
-    await refreshPenaltyResultsForSchoolYearWithClient(client, schoolYearId, undefined, keys ?? undefined);
+    await refreshPenaltyResultsForSchoolYearWithClient(client, schoolYearId, undefined, keys ?? undefined, input.penaltyIdentityChange);
     await bumpDerivedResultVersionWithClient(client, schoolYearId);
   }
 }
@@ -5123,12 +5120,39 @@ export async function lockManualAttendanceTransaction(client: PoolClient) {
   await lockAttendanceAbsenceSync(client);
 }
 
-async function insertManualAttendanceRecord(client: PoolClient, input: RawImportRow, cache: MasterlistCache) {
+async function canScopeAttendanceRecordEdit(
+  client: PoolClient,
+  records: Array<Pick<AttendanceRecord, "school_year_id" | "student_id" | "event_id" | "college" | "year_level">>,
+  row: ParsedAttendanceRow, schoolYearId: string | null, eventId: string | null,
+) {
+  if (!schoolYearId || !records.length || records.some(record =>
+    record.school_year_id !== schoolYearId || normalizeAttendanceStudentKey(record.student_id) !== normalizeAttendanceStudentKey(row.studentId)
+    || normalizeCollegeKey(record.college) !== normalizeCollegeKey(row.college)
+    || normalizeYearLevelKey(record.year_level) !== normalizeYearLevelKey(row.yearLevel))) return false;
+  return records.every(record => record.event_id === eventId)
+    || Boolean(eventId && await isEventInStudentRosterWithClient(client, schoolYearId, row.studentId, [eventId]));
+}
+
+async function insertManualAttendanceRecord(
+  client: PoolClient, input: RawImportRow, cache: MasterlistCache,
+  eventCache: Map<string, AttendanceEventRecord | null>, yearCache: Map<string, string>,
+  scopeEligibility: boolean[],
+) {
   let row = normalizeImportRows([input])[0];
   const attendanceType = getManualAttendanceType(input);
   const requestedEventId = cleanText(input.eventId ?? input.event_id);
-  const requestedEvent = attendanceType === "manual" && requestedEventId ? await getAttendanceEventById(client, requestedEventId) : null;
-  const masterlistYearId = requestedEvent?.school_year_id ?? await resolveSchoolYearId(client, (input.schoolYearId ?? input.school_year_id), [row.scannedAt]);
+  let requestedEvent: AttendanceEventRecord | null = null;
+  if (attendanceType === "manual" && requestedEventId) {
+    if (!eventCache.has(requestedEventId)) eventCache.set(requestedEventId, await getAttendanceEventById(client, requestedEventId));
+    requestedEvent = eventCache.get(requestedEventId) ?? null;
+  }
+  const requestedYear = input.schoolYearId ?? input.school_year_id;
+  const yearKey = JSON.stringify([cleanText(requestedYear), cleanText(requestedYear) ? null : row.scannedAt ?? null]);
+  let masterlistYearId = requestedEvent?.school_year_id ?? yearCache.get(yearKey);
+  if (!masterlistYearId) {
+    masterlistYearId = await resolveSchoolYearId(client, requestedYear, [row.scannedAt]);
+    yearCache.set(yearKey, masterlistYearId);
+  }
   row = validateAttendanceInput(input, await reconcileAttendanceRow(client, masterlistYearId, row, cache));
   if (row.masterlist_status === "unmatched") throw createValidationError(row.warnings?.join(" ") || "No unique masterlist match.");
   if ((!row.masterlist_status || row.masterlist_status === "no_masterlist") && !cleanText(row.college)) {
@@ -5148,6 +5172,7 @@ async function insertManualAttendanceRecord(client: PoolClient, input: RawImport
     requestedEvent,
   );
   const schoolYearId = event?.school_year_id ?? masterlistYearId;
+  scopeEligibility.push(attendanceType === "zero_attendance" || Boolean(event && await isEventInStudentRosterWithClient(client, schoolYearId, row.studentId, [event.id])));
   const noOfAbsences =
     attendanceType === "manual" && event
       ? 0
@@ -5221,13 +5246,18 @@ async function saveManualAttendanceInputs(inputs: RawImportRow[], onProgress?: M
     onProgress?.("waiting_for_lock", 0, "Waiting for lock");
     if (!context) await lockManualAttendanceTransaction(client);
     const cache: MasterlistCache = new Map();
+    const eventCache = new Map<string, AttendanceEventRecord | null>();
+    const yearCache = new Map<string, string>();
+    const scopeEligibility: boolean[] = [];
     const results: Awaited<ReturnType<typeof insertManualAttendanceRecord>>[] = [];
     for (const [index, input] of inputs.entries()) {
       onProgress?.("saving_events", 5 + 65 * index / inputs.length, `Saving event ${index + 1} of ${inputs.length}`);
-      results.push(await insertManualAttendanceRecord(client, input, cache));
+      results.push(await insertManualAttendanceRecord(client, input, cache, eventCache, yearCache, scopeEligibility));
     }
-    if (context) { for (const schoolYearId of new Set(results.map(result=>result.manualRecord.school_year_id))) context.defer({schoolYearId}); }
-    else await refreshDerivedAttendanceResultsForSchoolYearsWithClient(client, results.map(result => result.manualRecord.school_year_id), progress => {
+    const studentIds = scopeEligibility.every(Boolean) ? uniqueCleanTextValues(results.map(result => result.manualRecord.student_id)) : undefined;
+    const schoolYearIds = results.map(result => result.manualRecord.school_year_id);
+    if (context) { for (const schoolYearId of new Set(schoolYearIds)) context.defer({schoolYearId, ...(studentIds ? {studentIds, studentKeysOnly:true} : {})}); }
+    else await processAttendanceChangeWithClient(client, {schoolYearIds, studentIds, reason:"manual_attendance_save"}, progress => {
       const stages = { refreshing_final_results: ["Refreshing final results", 0], refreshing_penalties: ["Refreshing penalties", 1] } as const;
       const [message, index] = stages[progress.stage];
       onProgress?.(progress.stage, 70 + 27 * ((progress.scopeIndex - 1) * 2 + index) / (progress.scopeTotal * 2), message);
@@ -5269,6 +5299,7 @@ export async function updateAttendanceRecords(
   }
 
   return withTransaction(async (client) => {
+    await lockManualAttendanceTransaction(client);
     const existingResult = await client.query<AttendanceRecord>(
       `
         SELECT *
@@ -5295,6 +5326,9 @@ export async function updateAttendanceRecords(
       client,
       getManualAttendanceEventInput(input),
     );
+    const newSchoolYearId = event?.school_year_id ?? await resolveSchoolYearId(client, input.schoolYearId ?? input.school_year_id, [row.scannedAt]);
+    const canScope = await canScopeAttendanceRecordEdit(client, existingRecords, row, newSchoolYearId, event?.id ?? null);
+    const studentIds = canScope ? uniqueCleanTextValues([...existingRecords.map(record => record.student_id), row.studentId]) : undefined;
     await upsertStudent(client, row);
 
     const updatedResult = await client.query<AttendanceRecord>(
@@ -5319,13 +5353,7 @@ export async function updateAttendanceRecords(
       `,
       [
         uniqueIds,
-        event?.school_year_id ??
-          (await resolveSchoolYearId(
-            client,
-            (input as Record<string, unknown>).schoolYearId ??
-              (input as Record<string, unknown>).school_year_id,
-            [row.scannedAt],
-          )),
+        newSchoolYearId,
         event?.id ?? null,
         row.studentId,
         row.name,
@@ -5378,10 +5406,7 @@ export async function updateAttendanceRecords(
       );
       const records = await listRecordsByIds(client, refreshedRecordIds);
 
-      await refreshDerivedAttendanceResultsForSchoolYearsWithClient(
-        client,
-        affectedSchoolYearIds,
-      );
+      await processAttendanceChangeWithClient(client, { schoolYearIds: affectedSchoolYearIds, studentIds, reason: "attendance_record_edit" });
 
       return {
         event,
@@ -5401,23 +5426,7 @@ export async function updateAttendanceRecords(
     );
     const records = await listRecordsByIds(client, updatedRecordIds);
 
-    const hasUnscopedSchoolYear = affectedSchoolYearIds.some(
-      (schoolYearId) => !cleanText(schoolYearId),
-    );
-    const refreshScopes: Array<string | undefined> = hasUnscopedSchoolYear
-      ? [undefined]
-      : uniqueCleanTextValues(affectedSchoolYearIds).map(
-          (schoolYearId) => schoolYearId,
-        );
-
-    // Student-profile edits should refresh attendance/fines immediately, but
-    // they must not silently mark saved calculation results as recalculated.
-    // The students-table change trigger intentionally leaves Calculate pending
-    // until the user explicitly runs and saves the calculation workflow.
-    for (const schoolYearId of refreshScopes) {
-      await refreshAttendanceFinalResultsWithClient(client, { schoolYearId });
-      await refreshPenaltyResultsForSchoolYearWithClient(client, schoolYearId);
-    }
+    await processAttendanceChangeWithClient(client, { schoolYearIds: affectedSchoolYearIds, studentIds, reason: "attendance_record_edit" });
 
     return {
       event,
@@ -5467,16 +5476,10 @@ async function updateManualAttendanceRecord(
     attendanceType,
     recordCollege,
     cleanText(row.yearLevel) || existingRecord.year_level,
+    requestedEvent,
   );
-  const schoolYearId =
-    event?.school_year_id ??
-    (await resolveSchoolYearId(
-      client,
-      (input as Record<string, unknown>).schoolYearId ??
-        (input as Record<string, unknown>).school_year_id ??
-        existingRecord.school_year_id,
-      [row.scannedAt, existingRecord.scanned_at],
-    ));
+  const schoolYearId = event?.school_year_id ?? masterlistYearId;
+  const canScope = await canScopeAttendanceRecordEdit(client, [existingRecord], row, schoolYearId, event?.id ?? existingRecord.event_id ?? null);
   const noOfAbsences =
     attendanceType === "manual" && event
       ? 0
@@ -5527,10 +5530,11 @@ async function updateManualAttendanceRecord(
   );
   const manualRecord = updatedResult.rows[0];
 
-  await refreshDerivedAttendanceResultsForSchoolYearsWithClient(client, [
-    existingRecord.school_year_id,
-    manualRecord.school_year_id,
-  ]);
+  await processAttendanceChangeWithClient(client, {
+    schoolYearIds: [existingRecord.school_year_id, manualRecord.school_year_id],
+    studentIds: canScope ? [existingRecord.student_id, manualRecord.student_id] : undefined,
+    reason: "manual_attendance_edit",
+  });
   const [fine] = await readManualPenaltyResults(client, [manualRecord]);
 
   return {
@@ -5556,6 +5560,7 @@ async function updateManualAttendanceRecord(
 export async function updateAttendanceRecord(id: string, input: RawImportRow) {
 
   return withTransaction(async (client) => {
+    await lockManualAttendanceTransaction(client);
     const existingResult = await client.query<AttendanceRecord>(
       "SELECT * FROM attendance_records WHERE id = $1 AND deleted_at IS NULL LIMIT 1",
       [id],
@@ -5576,6 +5581,9 @@ export async function updateAttendanceRecord(id: string, input: RawImportRow) {
       client,
       getManualAttendanceEventInput(input),
     );
+    const newSchoolYearId = event?.school_year_id ?? existingRecord.school_year_id ?? await resolveSchoolYearId(client, input.schoolYearId ?? input.school_year_id, [row.scannedAt]);
+    const canScope = await canScopeAttendanceRecordEdit(client, [existingRecord], row, newSchoolYearId, event?.id ?? null);
+    const studentIds = canScope ? [existingRecord.student_id, row.studentId] : undefined;
     await upsertStudent(client, row);
 
     const updatedResult = await client.query<AttendanceRecord>(
@@ -5599,14 +5607,7 @@ export async function updateAttendanceRecord(id: string, input: RawImportRow) {
       `,
       [
         id,
-        event?.school_year_id ??
-          existingRecord.school_year_id ??
-          (await resolveSchoolYearId(
-            client,
-            (input as Record<string, unknown>).schoolYearId ??
-              (input as Record<string, unknown>).school_year_id,
-            [row.scannedAt],
-          )),
+        newSchoolYearId,
         event?.id ?? null,
         row.studentId,
         row.name,
@@ -5649,10 +5650,7 @@ export async function updateAttendanceRecord(id: string, input: RawImportRow) {
         syncedFines.find((item) => item.attendance_record_id === record.id) ??
         null;
 
-      await refreshDerivedAttendanceResultsForSchoolYearsWithClient(client, [
-        existingRecord.school_year_id,
-        record.school_year_id,
-      ]);
+      await processAttendanceChangeWithClient(client, {schoolYearIds:[existingRecord.school_year_id, record.school_year_id],studentIds,reason:"attendance_record_edit"});
 
       return {
         event,
@@ -5663,10 +5661,7 @@ export async function updateAttendanceRecord(id: string, input: RawImportRow) {
 
     const fine = await syncFineForAttendanceRecord(client, record);
 
-    await refreshDerivedAttendanceResultsForSchoolYearsWithClient(client, [
-      existingRecord.school_year_id,
-      record.school_year_id,
-    ]);
+    await processAttendanceChangeWithClient(client, {schoolYearIds:[existingRecord.school_year_id, record.school_year_id],studentIds,reason:"attendance_record_edit"});
 
     return {
       event,
@@ -5678,6 +5673,7 @@ export async function updateAttendanceRecord(id: string, input: RawImportRow) {
 
 export async function deleteAttendanceRecord(id: string) {
   return withTransaction(async (client) => {
+    await lockManualAttendanceTransaction(client);
     const existingResult = await client.query<AttendanceRecord>(
       "SELECT * FROM attendance_records WHERE id = $1 AND deleted_at IS NULL LIMIT 1",
       [id],
@@ -5701,14 +5697,11 @@ export async function deleteAttendanceRecord(id: string) {
         );
       }
 
-      await refreshDerivedAttendanceResultsForSchoolYearsWithClient(client, [
-        record.school_year_id,
-      ]);
+      await processAttendanceChangeWithClient(client, {schoolYearIds:[record.school_year_id],studentIds:[record.student_id],reason:"attendance_record_delete"});
 
       return record;
     }
 
-    await lockManualAttendanceTransaction(client);
     const manualResult = await client.query<ManualAttendanceRecord>(
       `
         SELECT ${getManualRecordSelectSql()}
@@ -5725,21 +5718,11 @@ export async function deleteAttendanceRecord(id: string) {
       throw createValidationError("Attendance record not found.", 404);
     }
 
-    await client.query(
-      `
-        DELETE FROM penalty_results
-        WHERE source_table = 'manual_attendance_records'
-          AND source_record_id = $1
-      `,
-      [id],
-    );
     await client.query("DELETE FROM manual_attendance_records WHERE id = $1", [
       id,
     ]);
 
-    await refreshDerivedAttendanceResultsForSchoolYearsWithClient(client, [
-      manualRecord.school_year_id,
-    ]);
+    await processAttendanceChangeWithClient(client, {schoolYearIds:[manualRecord.school_year_id],studentIds:[manualRecord.student_id],reason:"manual_attendance_delete"});
 
     return manualRecordToAttendanceRecord(manualRecord);
   });
@@ -9807,6 +9790,7 @@ export async function refreshPenaltyResultsForSchoolYearWithClient(
   schoolYearId?: string,
   _calculationScopeKey?: string,
   masterlistStudentKeys?: string[],
+  identityChange?: PenaltyIdentityChange,
 ) {
   if (masterlistStudentKeys && !schoolYearId) throw createValidationError("Batched penalties require a school year.");
   const batchParams = masterlistStudentKeys ? [schoolYearId, masterlistStudentKeys] : [];
@@ -9842,10 +9826,14 @@ export async function refreshPenaltyResultsForSchoolYearWithClient(
           afr.name,
           afr.total_absences::INT AS no_of_absences,
           penalty.id AS penalty_id,
-          COALESCE(penalty.prescribed_penalty, 'No prescribed penalty configured.') AS prescribed_penalty,
+          COALESCE(CASE WHEN adj.action = 'override_penalty' THEN adj.prescribed_penalty END, penalty.prescribed_penalty, 'No prescribed penalty configured.') AS prescribed_penalty,
+          adj.id AS adjustment_id,
+          CASE WHEN adj.action = 'waive' THEN 'waived' ELSE 'unpaid' END AS status,
           'attendance_final_results'::TEXT AS source_table,
           afr.id AS source_record_id
         FROM visible_final_results afr
+        LEFT JOIN penalty_result_adjustments adj ON adj.school_year_id = afr.school_year_id
+          AND adj.student_key = LOWER(TRIM(afr.student_id)) AND adj.revoked_at IS NULL
         LEFT JOIN LATERAL (
           SELECT id, prescribed_penalty
           FROM penalties
@@ -9862,6 +9850,7 @@ export async function refreshPenaltyResultsForSchoolYearWithClient(
         penalty_id,
         prescribed_penalty,
         status,
+        adjustment_id,
         source_table,
         source_record_id
       )
@@ -9872,7 +9861,8 @@ export async function refreshPenaltyResultsForSchoolYearWithClient(
         no_of_absences,
         penalty_id,
         prescribed_penalty,
-        'unpaid',
+        status,
+        adjustment_id,
         source_table,
         source_record_id
       FROM totals
@@ -9882,6 +9872,7 @@ export async function refreshPenaltyResultsForSchoolYearWithClient(
         no_of_absences = EXCLUDED.no_of_absences,
         penalty_id = EXCLUDED.penalty_id,
         prescribed_penalty = EXCLUDED.prescribed_penalty,
+        adjustment_id = EXCLUDED.adjustment_id,
         source_table = EXCLUDED.source_table,
         source_record_id = EXCLUDED.source_record_id,
         updated_at = NOW()
@@ -9891,6 +9882,7 @@ export async function refreshPenaltyResultsForSchoolYearWithClient(
         penalty_results.no_of_absences,
         penalty_results.penalty_id,
         penalty_results.prescribed_penalty,
+        penalty_results.adjustment_id,
         penalty_results.source_table,
         penalty_results.source_record_id
       ) IS DISTINCT FROM (
@@ -9899,6 +9891,7 @@ export async function refreshPenaltyResultsForSchoolYearWithClient(
         EXCLUDED.no_of_absences,
         EXCLUDED.penalty_id,
         EXCLUDED.prescribed_penalty,
+        EXCLUDED.adjustment_id,
         EXCLUDED.source_table,
         EXCLUDED.source_record_id
       )
@@ -9906,6 +9899,23 @@ export async function refreshPenaltyResultsForSchoolYearWithClient(
     `,
     [schoolYearId ?? null, ...(masterlistStudentKeys ? [masterlistStudentKeys] : [])],
   );
+
+  if (identityChange && (schoolYearId ?? null) === identityChange.schoolYearId) {
+    await client.query(`
+      UPDATE penalty_results destination
+      SET status = CASE WHEN destination.status = 'paid' OR source.status = 'paid' THEN 'paid'
+                        WHEN destination.status = 'waived' OR source.status = 'waived' THEN 'waived'
+                        ELSE destination.status END,
+          updated_at = NOW()
+      FROM penalty_results source
+      WHERE destination.school_year_id IS NOT DISTINCT FROM $1::uuid
+        AND source.school_year_id IS NOT DISTINCT FROM destination.school_year_id
+        AND LOWER(TRIM(destination.student_id)) = LOWER(TRIM($2))
+        AND LOWER(TRIM(source.student_id)) = LOWER(TRIM($3)) AND destination.id <> source.id
+        AND (source.status = 'paid' AND destination.status <> 'paid'
+             OR source.status = 'waived' AND destination.status = 'unpaid')`,
+      [identityChange.schoolYearId, identityChange.to, identityChange.from]);
+  }
 
   await client.query(
     `
@@ -10083,486 +10093,164 @@ export async function updateAttendanceFinalResultProfile(
       throw createValidationError("Final attendance result not found.", 404);
     }
 
+    const schoolYearId = finalResult.school_year_id;
     const originalStudentId = cleanText(finalResult.student_id);
-    const targetStudentId = fieldSet.has("studentId")
-      ? cleanText(input.studentId ?? input.student_id)
-      : originalStudentId;
-
-    if (!targetStudentId) {
-      throw createValidationError("Student ID is required.");
+    const masterlistScoped = await isMasterlistActiveForSchoolYear(client, schoolYearId);
+    const requestedId = fieldSet.has("studentId") ? cleanText(input.studentId ?? input.student_id) : originalStudentId;
+    const targetStudentId = masterlistScoped && fieldSet.has("studentId") ? normalizeStudentNumberKey(requestedId) : requestedId;
+    if (!targetStudentId || (fieldSet.has("studentId") && isPlaceholderStudentNumber(targetStudentId))) {
+      throw createValidationError("A valid student ID is required.");
     }
-
-    const normalizedIdChanged =
-      targetStudentId.toLowerCase() !== originalStudentId.toLowerCase();
-
-    // Lock both identities in deterministic row order. The destination student
-    // is canonical if it already exists; the source must not replace it.
-    const studentsQuery = await client.query<{
-      id: string;
-      student_id: string;
-      name: string;
-      year_level: string | null;
-      college: string | null;
-      program: string | null;
-      institution: string | null;
-    }>(
-      `
-        SELECT id, student_id, name, year_level, college, program, institution
-        FROM students
-        WHERE LOWER(TRIM(student_id)) IN (LOWER(TRIM($1)), LOWER(TRIM($2)))
-        ORDER BY id
-        FOR UPDATE
-      `,
-      [originalStudentId, targetStudentId],
-    );
-    const existingStudent = studentsQuery.rows.find(
-      (student) => student.student_id.trim().toLowerCase() === originalStudentId.toLowerCase(),
-    ) ?? null;
-    const targetStudent = normalizedIdChanged
-      ? studentsQuery.rows.find(
-          (student) => student.student_id.trim().toLowerCase() === targetStudentId.toLowerCase(),
-        ) ?? null
-      : null;
-
-    // A destination ID may have attendance evidence but no students row.
-    // Prefer its existing profile over the source profile when merging.
-    const targetSourceProfileQuery = normalizedIdChanged && !targetStudent
-      ? await client.query<{
-          name: string;
-          year_level: string | null;
-          college: string | null;
-          program: string | null;
-          institution: string | null;
-        }>(
-          `
-            SELECT name, year_level, college, program, institution
-            FROM (
-              SELECT student_id, school_year_id, name, year_level, college,
-                     program, institution, updated_at, 0 AS priority
-              FROM attendance_final_results
-              WHERE LOWER(TRIM(student_id)) = LOWER(TRIM($1))
-              UNION ALL
-              SELECT student_id, school_year_id, name, year_level, college,
-                     program, institution, updated_at, 1 AS priority
-              FROM attendance_records
-              WHERE LOWER(TRIM(student_id)) = LOWER(TRIM($1)) AND deleted_at IS NULL
-              UNION ALL
-              SELECT student_id, school_year_id, name, year_level, college,
-                     program, institution, updated_at, 2 AS priority
-              FROM manual_attendance_records
-              WHERE LOWER(TRIM(student_id)) = LOWER(TRIM($1))
-            ) destination_profile
-            ORDER BY (school_year_id IS NOT DISTINCT FROM $2::uuid) DESC,
-                     priority ASC, updated_at DESC
-            LIMIT 1
-          `,
-          [targetStudentId, finalResult.school_year_id],
-        )
-      : null;
-    const targetSourceProfile = targetSourceProfileQuery?.rows[0] ?? null;
-    const destinationProfile = targetStudent ?? targetSourceProfile;
-
-    // The destination might exist only in imported/manual records (without a
-    // row in students). That is still a merge, not an unused-ID correction.
-    const destinationExistsQuery = normalizedIdChanged
-      ? await client.query<{ exists: boolean }>(
-          `
-            SELECT EXISTS (
-              SELECT 1 FROM students WHERE LOWER(TRIM(student_id)) = LOWER(TRIM($1))
-              UNION ALL
-              SELECT 1 FROM attendance_records WHERE LOWER(TRIM(student_id)) = LOWER(TRIM($1))
-              UNION ALL
-              SELECT 1 FROM manual_attendance_records WHERE LOWER(TRIM(student_id)) = LOWER(TRIM($1))
-              UNION ALL
-              SELECT 1 FROM attendance_requests WHERE LOWER(TRIM(student_id)) = LOWER(TRIM($1))
-              UNION ALL
-              SELECT 1 FROM attendance_final_results WHERE LOWER(TRIM(student_id)) = LOWER(TRIM($1))
-              UNION ALL
-              SELECT 1 FROM penalty_results WHERE LOWER(TRIM(student_id)) = LOWER(TRIM($1))
-              UNION ALL
-              SELECT 1 FROM fines WHERE LOWER(TRIM(student_id)) = LOWER(TRIM($1))
-              UNION ALL
-              SELECT 1 FROM attendance_student_event_overrides WHERE ${attendanceStudentKeySql("student_key")} = ${attendanceStudentKeySql("$1::text")}
-            ) AS exists
-          `,
-          [targetStudentId],
-        )
-      : null;
-    const mergedIntoExistingStudent = destinationExistsQuery?.rows[0]?.exists ?? false;
-
-    const targetName = fieldSet.has("name")
-      ? cleanText(input.name)
-      : cleanText(destinationProfile?.name) || cleanText(existingStudent?.name) || cleanText(finalResult.name);
-
-    if (!targetName) {
-      throw createValidationError("Name is required.");
-    }
-
-    const affectedSchoolYearsQuery = await client.query<{ school_year_id: string | null }>(
-      `
-        SELECT DISTINCT school_year_id
-        FROM (
-          SELECT school_year_id FROM attendance_records
-          WHERE LOWER(TRIM(student_id)) IN (LOWER(TRIM($1)), LOWER(TRIM($2)))
-            AND deleted_at IS NULL
-          UNION ALL
-          SELECT school_year_id FROM manual_attendance_records
-          WHERE LOWER(TRIM(student_id)) IN (LOWER(TRIM($1)), LOWER(TRIM($2)))
-          UNION ALL
-          SELECT school_year_id FROM attendance_final_results
-          WHERE LOWER(TRIM(student_id)) IN (LOWER(TRIM($1)), LOWER(TRIM($2)))
-          UNION ALL
-          SELECT school_year_id FROM attendance_student_event_overrides
-          WHERE ${attendanceStudentKeySql("student_key")} IN (${attendanceStudentKeySql("$1::text")}, ${attendanceStudentKeySql("$2::text")})
-        ) scoped_years
-      `,
-      [originalStudentId, targetStudentId],
-    );
-    const affectedSchoolYearIds = affectedSchoolYearsQuery.rows.map(
-      (row) => row.school_year_id,
-    );
-
-    const canonicalStudent = targetStudent ?? existingStudent;
-    const adoptDestinationProfile = normalizedIdChanged && !targetStudent && !!targetSourceProfile;
-    const profileValues = {
-      name: targetName,
-      yearLevel: fieldSet.has("yearLevel")
-        ? cleanText(input.yearLevel ?? input.year_level)
-        : cleanText(destinationProfile?.year_level ?? canonicalStudent?.year_level ?? finalResult.year_level),
-      college: fieldSet.has("college")
-        ? cleanText(input.college)
-        : cleanText(destinationProfile?.college ?? canonicalStudent?.college ?? finalResult.college),
-      program: fieldSet.has("program")
-        ? cleanText(input.program)
-        : cleanText(destinationProfile?.program ?? canonicalStudent?.program ?? finalResult.program),
-      institution: fieldSet.has("institution")
-        ? cleanText(input.institution)
-        : cleanText(destinationProfile?.institution ?? canonicalStudent?.institution ?? finalResult.institution),
+    const normalizedIdChanged = originalStudentId.toLowerCase() !== targetStudentId.toLowerCase();
+    const keySql = (value: string) => masterlistScoped ? `public.masterlist_student_number_key(${value})` : `LOWER(TRIM(${value}))`;
+    const originalKeyChanged = masterlistScoped
+      ? normalizeStudentNumberKey(originalStudentId) !== normalizeStudentNumberKey(targetStudentId)
+      : normalizedIdChanged;
+    const destination = normalizedIdChanged ? (await client.query<AttendanceFinalResultRecord>(`
+      SELECT * FROM attendance_final_results
+      WHERE school_year_id IS NOT DISTINCT FROM $1::uuid AND ${keySql("student_id")} = ${keySql("$2::text")}
+      ORDER BY (import_id IS NULL) DESC, updated_at DESC LIMIT 1`, [schoolYearId, targetStudentId])).rows[0] : undefined;
+    const mergedIntoExistingStudent = !!destination && originalKeyChanged;
+    const baseProfile = destination ?? finalResult;
+    const profile = {
+      name: fieldSet.has("name") ? cleanText(input.name) : cleanText(baseProfile.name),
+      yearLevel: fieldSet.has("yearLevel") ? cleanText(input.yearLevel ?? input.year_level) : cleanText(baseProfile.year_level),
+      college: fieldSet.has("college") ? cleanText(input.college) : cleanText(baseProfile.college),
+      program: fieldSet.has("program") ? cleanText(input.program) : cleanText(baseProfile.program),
+      institution: fieldSet.has("institution") ? cleanText(input.institution) : cleanText(baseProfile.institution),
     };
-
-    const allowProfile = !isPlaceholderStudentNumber(targetStudentId) && !(await client.query<{blocked:boolean}>(`SELECT public.is_masterlist_school_year($1::uuid) AND EXISTS (
-      SELECT 1 FROM attendance_records a WHERE a.school_year_id=$1 AND public.masterlist_student_number_key(a.student_id)=public.masterlist_student_number_key($2) AND a.masterlist_status='unmatched' AND ${getAttendanceRecordVisibilitySql("a")} AND LOWER(TRIM(a.name))=LOWER(TRIM($3))
-      UNION ALL SELECT 1 FROM manual_attendance_records a WHERE a.school_year_id=$1 AND public.masterlist_student_number_key(a.student_id)=public.masterlist_student_number_key($2) AND a.masterlist_status='unmatched' AND LOWER(TRIM(a.name))=LOWER(TRIM($3))
-    ) AND NOT EXISTS (SELECT 1 FROM student_masterlist m WHERE m.school_year_id=$1 AND m.student_number_key=public.masterlist_student_number_key($2) AND LOWER(TRIM(m.full_name))=LOWER(TRIM($3))) AS blocked`,[finalResult.school_year_id,targetStudentId,profileValues.name])).rows[0]?.blocked;
+    if (!profile.name) throw createValidationError("Name is required.");
     emit(30, "Saving the canonical student profile.");
-    if (allowProfile && canonicalStudent) {
-      await client.query(
-        `
-          UPDATE students
-          SET
-            student_id = CASE WHEN $8::BOOLEAN THEN $2 ELSE student_id END,
-            name = CASE WHEN $9::BOOLEAN THEN $3 ELSE name END,
-            year_level = CASE WHEN $10::BOOLEAN THEN NULLIF($4, '') ELSE year_level END,
-            college = CASE WHEN $11::BOOLEAN THEN NULLIF($5, '') ELSE college END,
-            program = CASE WHEN $12::BOOLEAN THEN NULLIF($6, '') ELSE program END,
-            institution = CASE WHEN $13::BOOLEAN THEN NULLIF($7, '') ELSE institution END,
-            updated_at = NOW()
-          WHERE id = $1
-        `,
-        [
-          canonicalStudent.id,
-          targetStudentId,
-          profileValues.name,
-          profileValues.yearLevel,
-          profileValues.college,
-          profileValues.program,
-          profileValues.institution,
-          fieldSet.has("studentId") && !targetStudent,
-          fieldSet.has("name") || (adoptDestinationProfile && !!cleanText(targetSourceProfile?.name)),
-          fieldSet.has("yearLevel") || (adoptDestinationProfile && !!cleanText(targetSourceProfile?.year_level)),
-          fieldSet.has("college") || (adoptDestinationProfile && !!cleanText(targetSourceProfile?.college)),
-          fieldSet.has("program") || (adoptDestinationProfile && !!cleanText(targetSourceProfile?.program)),
-          fieldSet.has("institution") || (adoptDestinationProfile && !!cleanText(targetSourceProfile?.institution)),
-        ],
-      );
-
-      if (targetStudent && existingStudent && targetStudent.id !== existingStudent.id) {
-        // Both students have their own UUID. Preserve the destination row,
-        // then remove the source identity after its records have been merged.
-        await client.query(`DELETE FROM students WHERE id = $1`, [existingStudent.id]);
+    if (masterlistScoped) {
+      const { rows } = await client.query<{
+        id: string; last_name: string; given_name: string; middle_initial: string | null;
+        student_number: string; full_name: string;
+      }>(`SELECT id,last_name,given_name,middle_initial,student_number,full_name FROM student_masterlist
+        WHERE school_year_id=$1 AND student_number_key=public.masterlist_student_number_key($2) FOR UPDATE`, [schoolYearId, originalStudentId]);
+      const master = rows[0];
+      if (!master) throw createValidationError("This student has no unique masterlist profile. Reassign the attendance record through the masterlist first.", 409);
+      if (originalKeyChanged) {
+        const existing = await client.query("SELECT 1 FROM student_masterlist WHERE school_year_id=$1 AND student_number_key=public.masterlist_student_number_key($2)", [schoolYearId, targetStudentId]);
+        if (existing.rows.length) throw createValidationError("The destination student already has a masterlist profile. Use masterlist reassignment to merge attendance evidence.", 409);
       }
-    } else if (allowProfile) {
-      await client.query(
-        `
-          INSERT INTO students (
-            student_id, name, year_level, college, program, institution
-          )
-          VALUES ($1, $2, NULLIF($3, ''), NULLIF($4, ''), NULLIF($5, ''), NULLIF($6, ''))
-        `,
-        [
-          targetStudentId,
-          profileValues.name,
-          profileValues.yearLevel,
-          profileValues.college,
-          profileValues.program,
-          profileValues.institution,
-        ],
-      );
-    }
-
-    const sourceProfileFieldsChanged =
-      fieldSet.has("name") ||
-      fieldSet.has("yearLevel") ||
-      fieldSet.has("college") ||
-      fieldSet.has("program") ||
-      fieldSet.has("institution");
-
-    if (sourceProfileFieldsChanged) {
-      const sourceProfileParams = [
-        originalStudentId,
-        fieldSet.has("name"),
-        profileValues.name,
-        fieldSet.has("yearLevel"),
-        profileValues.yearLevel,
-        fieldSet.has("college"),
-        profileValues.college,
-        fieldSet.has("program"),
-        profileValues.program,
-        fieldSet.has("institution"),
-        profileValues.institution,
-        targetStudentId,
-      ];
-      const sourceProfileSetSql = `
-        name = CASE WHEN $2::BOOLEAN THEN $3 ELSE name END,
-        year_level = CASE WHEN $4::BOOLEAN THEN NULLIF($5, '') ELSE year_level END,
-        college = CASE WHEN $6::BOOLEAN THEN NULLIF($7, '') ELSE college END,
-        program = CASE WHEN $8::BOOLEAN THEN NULLIF($9, '') ELSE program END,
-        institution = CASE WHEN $10::BOOLEAN THEN NULLIF($11, '') ELSE institution END,
-        updated_at = NOW()
-      `;
-
-      // Only explicitly edited profile fields change. Do not alter event IDs,
-      // attendance counts, scan times, remarks, or imported file provenance.
+      if (fieldSet.has("institution") && profile.institution !== cleanText(finalResult.institution)) {
+        throw createValidationError("Institution is not a masterlist profile field. Correct the source attendance record instead.", 409);
+      }
+      let lastName = master.last_name, givenName = master.given_name, middleInitial = master.middle_initial;
+      if (fieldSet.has("name") && profile.name !== master.full_name) {
+        const separator = profile.name.indexOf(",");
+        if (separator < 1 || !profile.name.slice(separator + 1).trim()) {
+          throw createValidationError("Enter the masterlist name as Last name, Given name.");
+        }
+        lastName = profile.name.slice(0, separator).trim();
+        givenName = profile.name.slice(separator + 1).trim();
+        const initial = givenName.match(/\s+([\p{L}])\.$/u);
+        middleInitial = initial?.[1] ?? null;
+        if (initial) givenName = givenName.slice(0, -initial[0].length).trim();
+        if (!givenName) throw createValidationError("Given name is required.");
+      }
+      await client.query(`UPDATE student_masterlist SET
+        student_number=CASE WHEN $2::boolean THEN $3 ELSE student_number END,
+        student_number_key=CASE WHEN $2::boolean THEN public.masterlist_student_number_key($3) ELSE student_number_key END,
+        full_name=CASE WHEN $4::boolean THEN $5 ELSE full_name END,
+        last_name=CASE WHEN $4::boolean THEN $6 ELSE last_name END,
+        given_name=CASE WHEN $4::boolean THEN $7 ELSE given_name END,
+        middle_initial=CASE WHEN $4::boolean THEN $8 ELSE middle_initial END,
+        name_key=CASE WHEN $4::boolean THEN $9 ELSE name_key END,
+        year_level=CASE WHEN $10::boolean THEN NULLIF($11,'') ELSE year_level END,
+        year_level_key=CASE WHEN $10::boolean THEN $12 ELSE year_level_key END,
+        college=CASE WHEN $13::boolean THEN NULLIF($14,'') ELSE college END,
+        program=CASE WHEN $15::boolean THEN NULLIF($16,'') ELSE program END,updated_at=NOW()
+        WHERE id=$1`, [master.id, fieldSet.has("studentId"), targetStudentId, fieldSet.has("name"), profile.name,
+        lastName, givenName, middleInitial, normalizeNameKey(`${givenName} ${lastName}`), fieldSet.has("yearLevel"),
+        profile.yearLevel, normalizeYearLevelKey(profile.yearLevel), fieldSet.has("college"), profile.college,
+        fieldSet.has("program"), profile.program]);
+    } else {
+      // The global legacy profile remains an input; source record writes below are semester-scoped.
+      await client.query(`INSERT INTO students(student_id,name,year_level,college,program,institution)
+        VALUES ($1,$2,NULLIF($3,''),NULLIF($4,''),NULLIF($5,''),NULLIF($6,''))
+        ON CONFLICT ((LOWER(TRIM(student_id)))) DO UPDATE SET
+          student_id=EXCLUDED.student_id,
+          name=CASE WHEN $7::boolean THEN EXCLUDED.name ELSE students.name END,
+          year_level=CASE WHEN $8::boolean THEN EXCLUDED.year_level ELSE students.year_level END,
+          college=CASE WHEN $9::boolean THEN EXCLUDED.college ELSE students.college END,
+          program=CASE WHEN $10::boolean THEN EXCLUDED.program ELSE students.program END,
+          institution=CASE WHEN $11::boolean THEN EXCLUDED.institution ELSE students.institution END,
+          updated_at=NOW()`, [targetStudentId,profile.name,profile.yearLevel,profile.college,profile.program,profile.institution,
+          fieldSet.has("name"),fieldSet.has("yearLevel"),fieldSet.has("college"),fieldSet.has("program"),fieldSet.has("institution")]);
       for (const table of ["attendance_records", "manual_attendance_records"]) {
-        await client.query(
-          `
-            UPDATE ${table}
-            SET ${sourceProfileSetSql}
-            WHERE (LOWER(TRIM(student_id)) = LOWER(TRIM($1))
-               OR LOWER(TRIM(student_id)) = LOWER(TRIM($12)))
-            ${table === "attendance_records" ? "AND deleted_at IS NULL" : ""}
-          `,
-          sourceProfileParams,
-        );
+        await client.query(`UPDATE ${table} SET
+          name=CASE WHEN $4::boolean THEN $5 ELSE name END,
+          year_level=CASE WHEN $6::boolean THEN NULLIF($7,'') ELSE year_level END,
+          college=CASE WHEN $8::boolean THEN NULLIF($9,'') ELSE college END,
+          program=CASE WHEN $10::boolean THEN NULLIF($11,'') ELSE program END,
+          institution=CASE WHEN $12::boolean THEN NULLIF($13,'') ELSE institution END,updated_at=NOW()
+          WHERE school_year_id IS NOT DISTINCT FROM $1::uuid AND LOWER(TRIM(student_id)) IN (LOWER(TRIM($2)),LOWER(TRIM($3)))
+          ${table === "attendance_records" ? "AND deleted_at IS NULL" : ""}`,
+          [schoolYearId,originalStudentId,targetStudentId,fieldSet.has("name"),profile.name,fieldSet.has("yearLevel"),profile.yearLevel,
+            fieldSet.has("college"),profile.college,fieldSet.has("program"),profile.program,fieldSet.has("institution"),profile.institution]);
       }
     }
 
-    emit(45, "Updating selected profile fields and merging student IDs if needed.");
+    emit(45, "Updating selected source records and student identities if needed.");
+    if (originalKeyChanged) {
+      // Do not silently discard evidence if two identities already have the same event.
+      const collision = await client.query(`SELECT 1 FROM attendance_records source JOIN attendance_records destination
+        ON destination.event_id=source.event_id AND destination.id<>source.id
+        WHERE source.school_year_id IS NOT DISTINCT FROM $1::uuid AND destination.school_year_id IS NOT DISTINCT FROM $1::uuid
+          AND ${keySql("source.student_id")}=${keySql("$2::text")} AND ${keySql("destination.student_id")}=${keySql("$3::text")}
+        LIMIT 1`, [schoolYearId,originalStudentId,targetStudentId]);
+      if (collision.rows.length) throw createValidationError("Both student IDs have attendance for the same event. Correct the conflicting source attendance records before merging.", 409);
+    }
     if (normalizedIdChanged) {
-      const collidingRecords = await client.query<{ keep_id: string; drop_id: string }>(
-        `
-          SELECT
-            CASE WHEN d.deleted_at IS NOT NULL AND s.deleted_at IS NULL THEN s.id ELSE d.id END AS keep_id,
-            CASE WHEN d.deleted_at IS NOT NULL AND s.deleted_at IS NULL THEN d.id ELSE s.id END AS drop_id
-          FROM attendance_records s
-          JOIN attendance_records d
-            ON d.event_id = s.event_id AND d.id <> s.id
-           AND LOWER(TRIM(d.student_id)) = LOWER(TRIM($1))
-          WHERE LOWER(TRIM(s.student_id)) = LOWER(TRIM($2)) AND s.event_id IS NOT NULL
-        `,
-        [targetStudentId, originalStudentId],
-      );
-      if (collidingRecords.rows.length) {
-        const keepIds = collidingRecords.rows.map((row) => row.keep_id);
-        const dropIds = collidingRecords.rows.map((row) => row.drop_id);
-        await client.query(
-          `
-            UPDATE fines SET attendance_record_id = p.keep_id, updated_at = NOW()
-            FROM unnest($1::uuid[], $2::uuid[]) AS p(keep_id, drop_id)
-            WHERE fines.attendance_record_id = p.drop_id
-          `,
-          [keepIds, dropIds],
-        );
-        await client.query(
-          `DELETE FROM attendance_records WHERE id = ANY($1::uuid[])`,
-          [dropIds],
-        );
+      const activeAdjustments = await client.query<{student_key:string}>(`SELECT student_key FROM penalty_result_adjustments
+        WHERE school_year_id=$1 AND student_key IN (LOWER(TRIM($2)),LOWER(TRIM($3))) AND revoked_at IS NULL FOR UPDATE`,
+        [schoolYearId,originalStudentId,targetStudentId]);
+      if (activeAdjustments.rows.length > 1) throw createValidationError("Both students have an active penalty adjustment. Revoke the conflicting adjustment before merging.", 409);
+      await client.query(`UPDATE penalty_result_adjustments SET student_key=LOWER(TRIM($3))
+        WHERE school_year_id=$1 AND student_key=LOWER(TRIM($2)) AND revoked_at IS NULL`, [schoolYearId,originalStudentId,targetStudentId]);
+    }
+    if (targetStudentId !== originalStudentId) {
+      for (const table of ["attendance_records", "manual_attendance_records", "attendance_requests", "fines"]) {
+        await client.query(`UPDATE ${table} SET student_id=$3
+          WHERE school_year_id IS NOT DISTINCT FROM $1::uuid AND ${keySql("student_id")}=${keySql("$2::text")}`,
+          [schoolYearId,originalStudentId,targetStudentId]);
       }
-
-      // These are the original evidence and transaction rows. Preserve every
-      // non-conflicting source row and its primary key, paid fine record, and
-      // separately submitted correction request.
-      for (const table of [
-        "attendance_records",
-        "manual_attendance_records",
-        "attendance_requests",
-        "fines",
-      ]) {
-        await client.query(
-          `
-            UPDATE ${table}
-            SET student_id = $1
-            WHERE LOWER(TRIM(student_id)) = LOWER(TRIM($2))
-          `,
-          [targetStudentId, originalStudentId],
-        );
+      if (masterlistScoped && originalKeyChanged) {
+        for (const table of ["attendance_records", "manual_attendance_records"]) {
+          await client.query(`UPDATE ${table} SET masterlist_original=jsonb_set(masterlist_original,'{reconciledStudentNumber}',to_jsonb($2::text),true)
+            WHERE school_year_id=$1 AND public.masterlist_student_number_key(student_id)=public.masterlist_student_number_key($2)
+            AND masterlist_original IS NOT NULL`, [schoolYearId,targetStudentId]);
+        }
       }
-
-      // Derived tables have unique student/school-year/scope indexes. Retain
-      // the destination row on overlap and rekey source-only rows, then
-      // recalculate the consolidated figures from all merged evidence.
-      for (const { table, scope } of [
-        {
-          table: "attendance_final_results",
-          scope: "destination.school_year_id IS NOT DISTINCT FROM source.school_year_id AND destination.import_id IS NOT DISTINCT FROM source.import_id",
-        },
-      ]) {
-        await client.query(
-          `
-            DELETE FROM ${table} AS source
-            WHERE LOWER(TRIM(source.student_id)) = LOWER(TRIM($2))
-              AND EXISTS (
-                SELECT 1 FROM ${table} AS destination
-                WHERE LOWER(TRIM(destination.student_id)) = LOWER(TRIM($1))
-                  AND ${scope}
-                  AND destination.id <> source.id
-              )
-          `,
-          [targetStudentId, originalStudentId],
-        );
-        await client.query(
-          `
-            UPDATE ${table}
-            SET student_id = $1
-            WHERE LOWER(TRIM(student_id)) = LOWER(TRIM($2))
-          `,
-          [targetStudentId, originalStudentId],
-        );
-      }
-
-      // Penalty statuses are not derived. Never reset a paid or waived result
-      // to unpaid when two student identities collide for the same year.
-      await client.query(
-        `
-          UPDATE penalty_results AS destination
-          SET status = CASE
-            WHEN destination.status = 'paid' OR source.status = 'paid' THEN 'paid'
-            WHEN destination.status = 'waived' OR source.status = 'waived' THEN 'waived'
-            ELSE destination.status
-          END,
-          updated_at = NOW()
-          FROM penalty_results AS source
-          WHERE LOWER(TRIM(destination.student_id)) = LOWER(TRIM($1))
-            AND LOWER(TRIM(source.student_id)) = LOWER(TRIM($2))
-            AND destination.school_year_id IS NOT DISTINCT FROM source.school_year_id
-            AND destination.id <> source.id
-        `,
-        [targetStudentId, originalStudentId],
-      );
-      await client.query(
-        `
-          DELETE FROM penalty_results AS source
-          WHERE LOWER(TRIM(source.student_id)) = LOWER(TRIM($2))
-            AND EXISTS (
-              SELECT 1 FROM penalty_results AS destination
-              WHERE LOWER(TRIM(destination.student_id)) = LOWER(TRIM($1))
-                AND destination.school_year_id IS NOT DISTINCT FROM source.school_year_id
-                AND destination.id <> source.id
-            )
-        `,
-        [targetStudentId, originalStudentId],
-      );
-      await client.query(
-        `
-          UPDATE penalty_results
-          SET student_id = $1
-          WHERE LOWER(TRIM(student_id)) = LOWER(TRIM($2))
-        `,
-        [targetStudentId, originalStudentId],
-      );
-
-      // Existing destination corrections win when both identifiers have an
-      // explicit adjustment for the same event. All non-conflicting source
-      // corrections move to the destination key, then the old key is removed.
-      await client.query(
-        `
-          INSERT INTO attendance_student_event_overrides (
-            school_year_id, student_key, event_id, attended, updated_by,
-            created_at, updated_at
-          )
-          SELECT DISTINCT ON (school_year_id,event_id) school_year_id, ${attendanceStudentKeySql("$1::text")}, event_id, attended,
-                 updated_by, created_at, updated_at
-          FROM attendance_student_event_overrides
-          WHERE ${attendanceStudentKeySql("student_key")} = ${attendanceStudentKeySql("$2::text")}
-            AND ${attendanceStudentKeySql("$1::text")} <> ${attendanceStudentKeySql("$2::text")}
+      if (originalKeyChanged) {
+        // Keep the latest explicit correction on overlapping event keys.
+        await client.query(`INSERT INTO attendance_student_event_overrides(school_year_id,student_key,event_id,attended,updated_by,created_at,updated_at)
+          SELECT DISTINCT ON (school_year_id,event_id) school_year_id,${attendanceStudentKeySql("$3::text")},event_id,attended,updated_by,created_at,updated_at
+          FROM attendance_student_event_overrides WHERE school_year_id=$1 AND ${attendanceStudentKeySql("student_key")}=${attendanceStudentKeySql("$2::text")}
           ORDER BY school_year_id,event_id,updated_at DESC,id DESC
-          ON CONFLICT (school_year_id, student_key, event_id) DO UPDATE
-            SET attended=EXCLUDED.attended,updated_by=EXCLUDED.updated_by,updated_at=EXCLUDED.updated_at
-            WHERE attendance_student_event_overrides.updated_at < EXCLUDED.updated_at
-        `,
-        [targetStudentId, originalStudentId],
-      );
-      await client.query(
-        `
-          DELETE FROM attendance_student_event_overrides
-          WHERE ${attendanceStudentKeySql("student_key")} = ${attendanceStudentKeySql("$1::text")}
-            AND ${attendanceStudentKeySql("$1::text")} <> ${attendanceStudentKeySql("$2::text")}
-        `,
-        [originalStudentId,targetStudentId],
-      );
-    } else if (targetStudentId !== originalStudentId) {
-      // Only the capitalization changed: normalize stored ID copies without
-      // merging rows or touching the already-normalized correction keys.
-      for (const table of [
-        "attendance_records",
-        "manual_attendance_records",
-        "attendance_requests",
-        "attendance_final_results",
-        "penalty_results",
-        "fines",
-      ]) {
-        await client.query(
-          `UPDATE ${table}
-           SET student_id = $1
-           WHERE LOWER(TRIM(student_id)) = LOWER(TRIM($2))`,
-          [targetStudentId, originalStudentId],
-        );
+          ON CONFLICT (school_year_id,student_key,event_id) DO UPDATE SET attended=EXCLUDED.attended,updated_by=EXCLUDED.updated_by,updated_at=EXCLUDED.updated_at
+          WHERE attendance_student_event_overrides.updated_at<EXCLUDED.updated_at`, [schoolYearId,originalStudentId,targetStudentId]);
+        await client.query(`DELETE FROM attendance_student_event_overrides WHERE school_year_id=$1
+          AND ${attendanceStudentKeySql("student_key")}=${attendanceStudentKeySql("$2::text")}
+          AND ${attendanceStudentKeySql("$2::text")}<>${attendanceStudentKeySql("$3::text")}`, [schoolYearId,originalStudentId,targetStudentId]);
       }
     }
 
-    if (!affectedSchoolYearIds.length) {
-      affectedSchoolYearIds.push(finalResult.school_year_id);
-    }
-
-    await refreshDerivedAttendanceResultsForSchoolYearsWithClient(
-      client,
-      affectedSchoolYearIds,
-      ({ stage, scopeIndex, scopeTotal }) => {
-        const phase = { refreshing_final_results: 0, refreshing_penalties: 1 }[stage];
-        const label = { refreshing_final_results: "Rebuilding final attendance results", refreshing_penalties: "Refreshing penalties" }[stage];
-        emit(55 + Math.floor(36 * ((scopeIndex - 1) * 2 + phase) / (scopeTotal * 2)), `${label} (school year ${scopeIndex}/${scopeTotal}).`);
-      },
-    );
-
-    // The source final-result row can legitimately disappear when its scope
-    // collides with the destination. Return the merged result by canonical ID.
-    const refreshedResultQuery = await client.query<AttendanceFinalResultRecord>(
-      `
-        SELECT *
-        FROM attendance_final_results
-        WHERE import_id IS NULL
-          AND school_year_id IS NOT DISTINCT FROM $2::uuid
-          AND LOWER(TRIM(student_id)) = LOWER(TRIM($3))
-        ORDER BY (id = $1::uuid) DESC, updated_at DESC
-        LIMIT 1
-      `,
-      [id, finalResult.school_year_id, targetStudentId],
-    );
-    let refreshedResult = refreshedResultQuery.rows[0];
-
-    if (!refreshedResult) {
-      const fallbackResultQuery = await client.query<AttendanceFinalResultRecord>(
-        `
-          SELECT *
-          FROM attendance_final_results
-          WHERE LOWER(TRIM(student_id)) = LOWER(TRIM($1))
-          ORDER BY (import_id IS NULL) DESC, updated_at DESC
-          LIMIT 1
-        `,
-        [targetStudentId],
-      );
-      refreshedResult = fallbackResultQuery.rows[0] ?? finalResult;
-    }
+    await processAttendanceChangeWithClient(client, {
+      schoolYearIds: [schoolYearId], reason: "profile_edit",
+      // A college/year-level change can alter the event denominator for other students.
+      ...(!normalizedIdChanged && !fieldSet.has("college") && !fieldSet.has("yearLevel") ? {studentIds: [originalStudentId, targetStudentId]} : {}),
+      ...(normalizedIdChanged ? {penaltyIdentityChange: {schoolYearId,from:originalStudentId,to:targetStudentId}} : {}),
+    }, ({stage,scopeIndex,scopeTotal}) => {
+      const phase = {refreshing_final_results:0,refreshing_penalties:1}[stage];
+      const label = {refreshing_final_results:"Rebuilding final attendance results",refreshing_penalties:"Refreshing penalties"}[stage];
+      emit(55 + Math.floor(36 * ((scopeIndex - 1) * 2 + phase) / (scopeTotal * 2)), `${label} (school year ${scopeIndex}/${scopeTotal}).`);
+    });
+    const refreshedResult = (await client.query<AttendanceFinalResultRecord>(`SELECT * FROM attendance_final_results
+      WHERE school_year_id IS NOT DISTINCT FROM $1::uuid AND ${keySql("student_id")}=${keySql("$2::text")}
+      ORDER BY (import_id IS NULL) DESC,updated_at DESC LIMIT 1`, [schoolYearId,targetStudentId])).rows[0];
+    if (!refreshedResult) throw createValidationError("The corrected source did not produce a final result. No profile changes were saved.", 409);
 
     emit(95, "Committing the student profile and recalculated results.");
     return {
@@ -10583,7 +10271,6 @@ export type StudentEventAttendanceProgress = {
     | "checking_event"
     | "saving_override"
     | "refreshing_final_results"
-    | "refreshing_calculations"
     | "refreshing_penalties"
     | "committing"
     | "completed";
@@ -10722,28 +10409,36 @@ export async function writeStudentEventAttendancesWithClient(
 // Attendance adjustments cannot introduce a new college event: eligibility was
 // checked before saving. A removed override can, however, remove the last source
 // for an event. In that case refresh all keys in resumable batches.
+export async function isEventInStudentRosterWithClient(
+  client: PoolClient, schoolYearId: string | null, studentId: string, eventIds: string[],
+): Promise<boolean> {
+  if (!schoolYearId) return false;
+  if (!eventIds.length) return true;
+  const { rows } = await client.query<{ unchanged: boolean }>(`
+    WITH ${attendanceEventRosterScopeCteSql("$1", "$3")}
+    SELECT NOT EXISTS (
+      SELECT 1 FROM unnest($3::uuid[]) AS requested(event_id)
+      WHERE NOT EXISTS (
+        SELECT 1 FROM event_roster_scope roster
+        JOIN student_masterlist ml ON ml.school_year_id = $1::uuid
+          AND ml.student_number_key = public.masterlist_student_number_key($2::text)
+        WHERE roster.event_id = requested.event_id AND roster.college_key = ${getCanonicalCollegeKeySql("ml", "ml")}
+      )
+    ) AS unchanged`, [schoolYearId, studentId, eventIds]);
+  return rows[0]?.unchanged === true;
+}
+
 export async function planStudentEventRefreshKeys(
   client: PoolClient,
   schoolYearId: string,
   studentId: string,
   changes: StudentEventAttendanceChange[],
+  fallbackToFullKeys = true,
 ): Promise<string[] | null> {
-  const scope = await client.query<{ active: boolean }>(`SELECT ${hasMasterlistScopeSql("$1::uuid")} AS active`, [schoolYearId]);
-  if (!scope.rows[0]?.active) return null;
+  if (!(await isMasterlistDerivedRefreshScope(client, schoolYearId))) return null;
   const removed = changes.filter(change => !change.attended).map(change => change.eventId);
-  if (removed.length) {
-    const { rows } = await client.query<{ unchanged: boolean }>(`
-      WITH ${attendanceEventRosterScopeCteSql("$1", "$3")}
-      SELECT NOT EXISTS (
-        SELECT 1 FROM unnest($3::uuid[]) AS removed(event_id)
-        WHERE NOT EXISTS (
-          SELECT 1 FROM event_roster_scope roster
-          JOIN student_masterlist ml ON ml.school_year_id = $1::uuid
-            AND ml.student_number_key = public.masterlist_student_number_key($2::text)
-          WHERE roster.event_id = removed.event_id AND roster.college_key = ${getCanonicalCollegeKeySql("ml", "ml")}
-        )
-      ) AS unchanged`, [schoolYearId, studentId, removed]);
-    if (!rows[0]?.unchanged) return prepareMasterlistDerivedRefresh(client, schoolYearId, false);
+  if (removed.length && !(await isEventInStudentRosterWithClient(client, schoolYearId, studentId, removed))) {
+    return fallbackToFullKeys ? prepareMasterlistDerivedRefresh(client, schoolYearId, false) : null;
   }
   return planScopedStudentRefreshKeys(client, schoolYearId, [studentId]);
 }
@@ -10788,7 +10483,8 @@ export async function setStudentEventAttendances(
     await lockManualAttendanceTransaction(client);
     const { schoolYearId, ...saved } = await writeStudentEventAttendancesWithClient(client, finalResultId, changes, updatedBy, onProgress);
     if (saved.updatedCount) {
-      await refreshDerivedAttendanceResultsForSchoolYearsWithClient(client, [schoolYearId], ({ stage }) => {
+      const keys = await planStudentEventRefreshKeys(client, schoolYearId, saved.studentId, saved.changes.filter(change => change.updated), false);
+      await processAttendanceChangeWithClient(client, {schoolYearIds:[schoolYearId],studentIds:keys ? [saved.studentId] : undefined,reason:"event_attendance_edit"}, ({ stage }) => {
         const progress = { refreshing_final_results: 52, refreshing_penalties: 77 };
         emit(stage, progress[stage], `${stage.replace(/_/g, " ")}: recalculating school-year results.`);
       });
@@ -10832,8 +10528,13 @@ export async function setStudentEventAttendancesBatch(
         results.push({ finalResultId: entry.finalResultId, error: error.message });
       }
     }
-    if (results.some(result => (result.saved?.updatedCount ?? 0) > 0)) {
-      await refreshDerivedAttendanceResultsForSchoolYearsWithClient(client, [schoolYearId], ({ stage }) =>
+    const changed = results.flatMap(result => result.saved && result.saved.updatedCount ? [result.saved] : []);
+    if (changed.length) {
+      let canScope = true;
+      for (const saved of changed) {
+        if (!(await planStudentEventRefreshKeys(client, schoolYearId, saved.studentId, saved.changes.filter(change => change.updated), false))) { canScope = false; break; }
+      }
+      await processAttendanceChangeWithClient(client, {schoolYearIds:[schoolYearId],studentIds:canScope ? changed.map(saved => saved.studentId) : undefined,reason:"event_attendance_batch"}, ({ stage }) =>
         onProgress?.(`${stage.replace(/_/g, " ")} (one refresh for the entire repair batch)…`));
     }
     onProgress?.("Committing the repair batch…");
@@ -11289,86 +10990,11 @@ export async function listManualAttendanceRecords(
   return result.rows;
 }
 
-export async function deleteAttendanceFinalResultsByIds(
-  ids: string[],
-): Promise<DeletedAttendanceFinalResultsResult> {
-  return withTransaction(async (client) => {
-    const uniqueIds = uniqueCleanTextValues(ids);
-
-    if (!uniqueIds.length) {
-      return {
-        deletedCount: 0,
-        deletedRecords: [],
-      };
-    }
-
-    const result = await client.query<AttendanceFinalResultRecord>(
-      `
-        SELECT
-          afr.*,
-          ai.event_id,
-          ae.name AS event_name,
-          ae.event_order,
-          ae.event_start_at,
-          ae.event_end_at
-        FROM attendance_final_results afr
-        LEFT JOIN attendance_imports ai ON ai.id = afr.import_id AND ai.deleted_at IS NULL
-        LEFT JOIN attendance_events ae ON ae.id = ai.event_id
-        WHERE afr.id = ANY($1::uuid[])
-          AND (afr.import_id IS NULL OR ai.id IS NOT NULL)
-        ORDER BY afr.created_at DESC
-      `,
-      [uniqueIds],
-    );
-    const records = result.rows;
-    const recordIds = records.map((record) => record.id);
-
-    if (!recordIds.length) {
-      return {
-        deletedCount: 0,
-        deletedRecords: [],
-      };
-    }
-
-    await client.query(
-      `
-        DELETE FROM penalty_results pr
-        USING attendance_final_results afr
-        WHERE afr.id = ANY($1::uuid[])
-          AND pr.school_year_id IS NOT DISTINCT FROM afr.school_year_id
-          AND LOWER(TRIM(pr.student_id)) = LOWER(TRIM(afr.student_id))
-      `,
-      [recordIds],
-    );
-
-    await client.query(
-      "DELETE FROM attendance_final_results WHERE id = ANY($1::uuid[])",
-      [recordIds],
-    );
-
-    return {
-      deletedCount: records.length,
-      deletedRecords: records,
-    };
-  });
-}
-
-export async function deleteAttendanceFinalResultsBySchoolYear(
-  schoolYearId: string,
-): Promise<DeletedAttendanceFinalResultsResult> {
-  const records = await listAttendanceFinalResults({
-    schoolYearId,
-    limit: 100000,
-    offset: 0,
-  });
-
-  return deleteAttendanceFinalResultsByIds(records.map((record) => record.id));
-}
-
 export async function deleteManualAttendanceRecordsByIds(
   ids: string[],
 ): Promise<DeletedManualAttendanceRecordsResult> {
   return withTransaction(async (client) => {
+    await lockManualAttendanceTransaction(client);
     const uniqueIds = uniqueCleanTextValues(ids);
 
     if (!uniqueIds.length) {
@@ -11399,23 +11025,15 @@ export async function deleteManualAttendanceRecordsByIds(
     }
 
     await client.query(
-      `
-        DELETE FROM penalty_results
-        WHERE source_table = 'manual_attendance_records'
-          AND source_record_id::TEXT = ANY($1::TEXT[])
-      `,
-      [recordIds],
-    );
-
-    await client.query(
       "DELETE FROM manual_attendance_records WHERE id = ANY($1::uuid[])",
       [recordIds],
     );
 
-    await refreshDerivedAttendanceResultsForSchoolYearsWithClient(
-      client,
-      records.map((record) => record.school_year_id),
-    );
+    await processAttendanceChangeWithClient(client, {
+      schoolYearIds: records.map(record => record.school_year_id),
+      studentIds: uniqueCleanTextValues(records.map(record => record.student_id)),
+      reason: "manual_attendance_delete",
+    });
 
     return {
       deletedCount: records.length,
@@ -11562,7 +11180,6 @@ export type SaveEventExemptionsProgress = {
     | "collecting_students"
     | "syncing_absences"
     | "refreshing_final_results"
-    | "refreshing_calculations"
     | "refreshing_penalties"
     | "finalizing";
   percent: number;
@@ -12267,7 +11884,6 @@ export type RemoveSelectedEventExemptionsProgress = {
     | "removing_exemptions"
     | "syncing_absences"
     | "refreshing_final_results"
-    | "refreshing_calculations"
     | "refreshing_penalties"
     | "finalizing";
   percent: number;

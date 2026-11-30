@@ -338,6 +338,9 @@ export type FineRecord = {
 };
 
 export type PenaltyResultRecord = {
+  adjustment_id?: string | null;
+  adjustment_action?: "waive" | "override_penalty" | null;
+  adjustment_reason?: string | null;
   id: string;
   school_year_id: string | null;
   student_id: string;

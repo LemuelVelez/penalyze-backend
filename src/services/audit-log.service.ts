@@ -267,7 +267,6 @@ function getAuditContext(method: string, path: string): AuditContext {
     { matches: (m, p) => m === "PATCH" && /^\/api\/attendance\/final-results\/[^/]+\/events\/batch\/progress$/.test(p), action: "Updated student event attendance (batch)", resourceType: "attendance final result", category: "Attendance Records & Final Results", describe: describeEventAttendance },
     { matches: (m, p) => m === "PATCH" && /^\/api\/attendance\/final-results\/[^/]+\/events\/[^/]+(?:\/progress)?$/.test(p), action: "Updated student event attendance", resourceType: "attendance final result", category: "Attendance Records & Final Results", describe: describeEventAttendance },
     { matches: (m, p) => m === "PATCH" && /^\/api\/attendance\/final-results\/[^/]+\/profile$/.test(p), action: "Updated student profile in final results", resourceType: "attendance final result", category: "Attendance Records & Final Results", describe: describeProfile },
-    { matches: (m, p) => m === "DELETE" && p.startsWith("/api/attendance/final-results"), action: "Deleted attendance final result", resourceType: "attendance final result", category: "Attendance Records & Final Results", describe: describeDetails },
     { matches: (m, p) => m === "POST" && p.endsWith("/calculation-results/preview"), action: "Previewed calculation results", resourceType: "calculation result", category: "Calculation Results", describe: describeDetails },
     { matches: (m, p) => m === "POST" && p.endsWith("/calculation-results/refresh"), action: "Refreshed calculation results", resourceType: "calculation result", category: "Calculation Results", describe: describeDetails },
     { matches: (m, p) => m === "POST" && p === "/api/attendance/calculation-results/repair-consistency", action: "Repaired attendance calculation consistency", resourceType: "calculation result", category: "Calculation Results", describe: describeRepair },
@@ -279,9 +278,9 @@ function getAuditContext(method: string, path: string): AuditContext {
     { matches: (m, p) => m === "POST" && p === "/api/fines/penalties/seed", action: "Seeded penalties", resourceType: "penalty", category: "Penalties & Fines", describe: describeIds },
     { matches: (m, p) => ["PATCH", "PUT"].includes(m) && /^\/api\/fines\/penalties\//.test(p), action: "Updated penalty", resourceType: "penalty", category: "Penalties & Fines", describe: describePenalty },
     { matches: (m, p) => m === "DELETE" && /^\/api\/fines\/penalties\//.test(p), action: "Deleted penalty", resourceType: "penalty", category: "Penalties & Fines", describe: describePenalty },
+    { matches: (m, p) => m === "POST" && /^\/api\/fines\/penalty-results\/[^/]+\/adjustments$/.test(p), action: "Adjusted penalty result", resourceType: "penalty result", category: "Penalties & Fines", describe: describeDetails },
+    { matches: (m, p) => m === "DELETE" && /^\/api\/fines\/penalty-results\/[^/]+\/adjustments\/[^/]+$/.test(p), action: "Revoked penalty adjustment", resourceType: "penalty result", category: "Penalties & Fines", describe: describeDetails },
     { matches: (m, p) => m === "POST" && p.endsWith("/penalty-results/refresh"), action: "Refreshed penalty results", resourceType: "penalty result", category: "Penalties & Fines", describe: describePenalty },
-    { matches: (m, p) => ["PATCH", "PUT"].includes(m) && p.includes("/penalty-results/"), action: "Updated penalty result", resourceType: "penalty result", category: "Penalties & Fines", describe: describeDetails },
-    { matches: (m, p) => m === "DELETE" && p.startsWith("/api/fines/penalty-results"), action: "Deleted penalty result", resourceType: "penalty result", category: "Penalties & Fines", describe: describePenalty },
     { matches: (m, p) => m === "POST" && p === "/api/fines/zero-attendance", action: "Registered zero attendance", resourceType: "fine", category: "Penalties & Fines", describe: describeName },
   ];
 

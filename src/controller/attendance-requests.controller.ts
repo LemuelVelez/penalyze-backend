@@ -157,7 +157,6 @@ function sendReviewFailure(res: Response, error: unknown, fallback: string, stag
     waiting_for_lock: "waiting for the attendance lock",
     syncing_absences: "recalculating absences",
     refreshing_final_results: "refreshing final attendance results",
-    refreshing_calculations: "refreshing attendance calculations",
     refreshing_penalties: "refreshing fines and penalties",
     finalizing: "finalizing the request",
   };

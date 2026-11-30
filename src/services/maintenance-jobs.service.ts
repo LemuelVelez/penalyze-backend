@@ -161,7 +161,7 @@ export async function runJob(id: string, onProgress?: (progress: JobProgress) =>
           primary: "Validating the attendance request review.",
           sync_absences: "Recalculating absences from the saved approval.",
           refresh_final_results: "Refreshing final attendance results.",
-          refresh_calculations: "Refreshing attendance calculations.",
+          refresh_calculations: "Refreshing penalties.",
           refresh_penalties: "Refreshing fines and penalties.",
           finalize: "Finalizing the saved attendance request review.",
         };

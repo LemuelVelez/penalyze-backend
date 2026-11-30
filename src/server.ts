@@ -43,8 +43,6 @@ import {
   masterlistUpload,
   colleges as attendanceColleges,
   deleteEvent as deleteAttendanceEvent,
-  deleteFinalResult as deleteAttendanceFinalResult,
-  deleteFinalResults as deleteAttendanceFinalResults,
   deleteImport as deleteAttendanceImport,
   deleteImports as deleteAttendanceImports,
   deleteManualRecord as deleteAttendanceManualRecord,
@@ -99,8 +97,6 @@ import {
 } from "./controller/attendance.controller";
 import {
   deletePenalty,
-  deletePenaltyResultRow,
-  deletePenaltyResultRows,
   fines,
   matchPenalty,
   penalties,
@@ -108,12 +104,13 @@ import {
   penaltyResultAbsentEvents,
   penaltyResultColleges,
   refreshPenaltyResultRows,
+  createPenaltyAdjustment,
+  revokePenaltyAdjustment,
   registerZeroAttendance,
   savePenalty,
   seedPenalties,
   summary,
   updatePenalty,
-  updatePenaltyResultRow,
 } from "./controller/fines.controller";
 import {
   activate as activateSchoolYear,
@@ -431,8 +428,6 @@ app.patch(
   "/api/attendance/final-results/:id/profile/progress",
   requireAuth, requireAdmin, updateFinalResultProfileWithProgress,
 );
-app.delete("/api/attendance/final-results", requireAuth, requireAdmin, deleteAttendanceFinalResults);
-app.delete("/api/attendance/final-results/:id", requireAuth, requireAdmin, deleteAttendanceFinalResult);
 app.post(
   "/api/attendance/final-results/refresh",
   requireAuth, requireAdmin, refreshAttendanceFinalResults,
@@ -500,11 +495,9 @@ app.get("/api/fines/summary", requireAuth, requireAdmin, summary);
 app.get("/api/fines/penalty-results/colleges", requireAuth, requireAdmin, penaltyResultColleges);
 app.get("/api/fines/penalty-results/:id/absent-events", requireAuth, requireAdmin, penaltyResultAbsentEvents);
 app.get("/api/fines/penalty-results", requireAuth, requireAdmin, penaltyResults);
-app.delete("/api/fines/penalty-results", requireAuth, requireAdmin, deletePenaltyResultRows);
-app.delete("/api/fines/penalty-results/:id", requireAuth, requireAdmin, deletePenaltyResultRow);
 app.post("/api/fines/penalty-results/refresh", requireAuth, requireAdmin, refreshPenaltyResultRows);
-app.put("/api/fines/penalty-results/:id", requireAuth, requireAdmin, updatePenaltyResultRow);
-app.patch("/api/fines/penalty-results/:id", requireAuth, requireAdmin, updatePenaltyResultRow);
+app.post("/api/fines/penalty-results/:id/adjustments", requireAuth, requireAdmin, createPenaltyAdjustment);
+app.delete("/api/fines/penalty-results/:id/adjustments/:adjustmentId", requireAuth, requireAdmin, revokePenaltyAdjustment);
 app.post("/api/fines/zero-attendance", requireAuth, requireAdmin, registerZeroAttendance);
 app.get("/api/fines/penalties", requireAuth, requireAdmin, penalties);
 app.post("/api/fines/penalties", requireAuth, requireAdmin, savePenalty);

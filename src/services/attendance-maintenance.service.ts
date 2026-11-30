@@ -15,7 +15,7 @@ const EVENT_REFRESH_BATCH_SIZE = 50;
 const EVENT_REFRESH_PHASES = ["refresh_final_results", "refresh_penalties"];
 type EventRefreshCursor = { scopeIndex?:number; offset?:number; refreshBatchSize?:number };
 const usesCheckpointedRefresh = (kind:string, operation?:string) =>
-  ["final_result_event_batch", "attendance_import_save", "request_group_review"].includes(kind) ||
+  ["final_result_event_batch", "attendance_import_save", "request_group_review", "manual_batch"].includes(kind) ||
   (kind === "derived_refresh" && operation === "final");
 export function smallerEventRefreshCursor(job: MaintenanceJob) {
   if (!usesCheckpointedRefresh(job.kind, (job.input as Input | null)?.operation)) return null;
@@ -99,7 +99,7 @@ export function attendanceMaintenanceHandler(kind:string):JobHandler {
         });state.fines=[];
       } else if(kind === "request_group_review") {
         const report = (progress: AttendanceRequestReviewProgress) => {
-          const stage = progress.stage === "syncing_absences" || progress.stage === "refreshing_final_results" || progress.stage === "refreshing_calculations" || progress.stage === "refreshing_penalties" || progress.stage === "finalizing" ? progress.stage : "reconciling_records";
+          const stage = progress.stage === "syncing_absences" || progress.stage === "refreshing_final_results" || progress.stage === "refreshing_penalties" || progress.stage === "finalizing" ? progress.stage : "reconciling_records";
           onProgress?.({stage,reviewStage:progress.stage,percent:Math.min(24,Math.floor(progress.percent*0.24)),message:progress.message,processed:progress.completed,total:progress.total});
         };
         if(input.operation === "single") state.result=await reviewAttendanceRequest(input.requestId,job.created_by,input.body as Parameters<typeof reviewAttendanceRequest>[2],report,undefined,primary);
@@ -156,7 +156,7 @@ export function attendanceMaintenanceHandler(kind:string):JobHandler {
       const scope=state.scopes[state.scopeIndex];
       const schoolYearId=scope.schoolYearId ?? undefined;
       if(phase === "sync_absences") {
-        const ids=scope.studentIds ?? [];
+        const ids=kind === "manual_batch" ? [] : scope.studentIds ?? [];
         const chunk=ids.slice(state.offset,state.offset+((job.cursor as EventRefreshCursor).refreshBatchSize ?? 25));
         if(chunk.length){const synced=await syncAbsencesForStudents(client,chunk,schoolYearId,scope.scopeFines,true);if(kind==="attendance_import_save"){const fines=new Map((state.fines??[]).map(fine=>[fine.id,fine]));for(const fine of synced.fines)fines.set(fine.id,fine);state.fines=[...fines.values()];}}
         state.offset+=chunk.length;
@@ -182,7 +182,7 @@ export function attendanceMaintenanceHandler(kind:string):JobHandler {
             const saved=state.result as Awaited<ReturnType<typeof writeStudentEventAttendancesWithClient>>;
             state.refreshKeys=await planStudentEventRefreshKeys(client,schoolYearId,saved.studentId,saved.changes.filter(change=>change.updated));
             delete state.refreshPlanPending;
-          } else if (["request_group_review","attendance_import_save"].includes(kind) && scope.studentKeysOnly && scope.studentIds?.length) {
+          } else if (["request_group_review","attendance_import_save","manual_batch"].includes(kind) && scope.studentKeysOnly && scope.studentIds?.length) {
             state.refreshKeys = await planScopedStudentRefreshKeys(client, schoolYearId, scope.studentIds);
             if(kind === "attendance_import_save" && state.refreshKeys === null && await isMasterlistDerivedRefreshScope(client,schoolYearId)) {
               state.refreshKeys=await prepareMasterlistDerivedRefresh(client,schoolYearId,false);

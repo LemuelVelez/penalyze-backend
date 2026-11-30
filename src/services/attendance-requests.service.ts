@@ -88,7 +88,6 @@ export type AttendanceRequestReviewProgress = {
     | "syncing_absences"
     | "updating_records"
     | "refreshing_final_results"
-    | "refreshing_calculations"
     | "refreshing_penalties"
     | "finalizing";
   percent: number;
