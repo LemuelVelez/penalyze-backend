@@ -33,6 +33,9 @@ type AttendanceRequestEventInput = {
   eventId?: unknown;
   eventName?: unknown;
   evidenceUrl?: unknown;
+  evidenceType?: unknown;
+  evidencePhotoUrl?: unknown;
+  evidenceDateTimeConfirmed?: unknown;
 };
 
 export type AttendanceRequestInput = {
@@ -229,7 +232,7 @@ function normalizeEvidenceUrl(value: unknown) {
 
 function normalizeRequestEvents(value: unknown) {
   if (!Array.isArray(value) || !value.length) {
-    throw createHttpError("Select at least one event you attended and provide an evidence link.");
+    throw createHttpError("Select at least one event you attended and provide the required evidence.");
   }
 
   if (value.length > 30) {
@@ -245,10 +248,26 @@ function normalizeRequestEvents(value: unknown) {
     if (seen.has(eventId)) throw createHttpError("The same event cannot be requested twice.");
     seen.add(eventId);
 
-    return {
-      eventId,
-      evidenceUrl: normalizeEvidenceUrl(input.evidenceUrl),
-    };
+    const evidenceType = input.evidenceType;
+    if (evidenceType !== "rep_conversation" && evidenceType !== "letter_with_rep_photo") {
+      throw createHttpError("Choose an evidence type for every selected event: a screenshot of your conversation with the College Representative, or a signed letter/note plus a photo of the College Representative holding it.");
+    }
+    const evidenceUrl = normalizeEvidenceUrl(input.evidenceUrl);
+    let evidencePhotoUrl: string | null = null;
+    if (evidenceType === "letter_with_rep_photo") {
+      if (!cleanText(input.evidencePhotoUrl)) {
+        throw createHttpError("A photo of the College Representative holding the signed letter/note is required.");
+      }
+      evidencePhotoUrl = normalizeEvidenceUrl(input.evidencePhotoUrl);
+      if (evidencePhotoUrl === evidenceUrl) {
+        throw createHttpError("The signed letter/note and the photo with the College Representative must be two different links.");
+      }
+    }
+    if (input.evidenceDateTimeConfirmed !== true) {
+      throw createHttpError("Confirm that the date and time are clearly visible in your evidence image(s).");
+    }
+
+    return { eventId, evidenceType, evidenceUrl, evidencePhotoUrl, evidenceDateTimeConfirmed: true };
   });
 }
 
@@ -514,6 +533,9 @@ async function getRequestViewById(
               'event_id', are.event_id,
               'event_name', are.event_name,
               'evidence_url', are.evidence_url,
+              'evidence_type', are.evidence_type,
+              'evidence_photo_url', are.evidence_photo_url,
+              'evidence_datetime_confirmed', are.evidence_datetime_confirmed,
               'created_at', are.created_at
             ) ORDER BY are.created_at, are.event_name
           ) FILTER (WHERE are.id IS NOT NULL),
@@ -654,6 +676,10 @@ export async function createAttendanceRequest(input: AttendanceRequestInput) {
         );
       }
 
+      if (input.evidenceUrl != null) {
+        throw createHttpError("Details correction requests cannot include event evidence.");
+      }
+
       const current = await getCurrentStudentDetails(client, studentId);
       if (!current.exists || !current.name) {
         throw createHttpError(
@@ -788,7 +814,13 @@ export async function createAttendanceRequest(input: AttendanceRequestInput) {
         ORDER BY created_at DESC LIMIT 1
       `, [schoolYearId, eventName]);
       if (!matched.rows.length) throw createHttpError("Selected event was not found.", 404);
-      return { eventId: matched.rows[0].id, evidenceUrl: submitted.evidenceUrl };
+      return {
+        eventId: matched.rows[0].id,
+        evidenceUrl: submitted.evidenceUrl,
+        evidenceType: submitted.evidenceType,
+        evidencePhotoUrl: submitted.evidencePhotoUrl,
+        evidenceDateTimeConfirmed: submitted.evidenceDateTimeConfirmed,
+      };
     })) : input.events;
     let events = normalizeRequestEvents(submittedEvents);
     if (!name) {
@@ -950,11 +982,14 @@ export async function createAttendanceRequest(input: AttendanceRequestInput) {
             request_id,
             event_id,
             event_name,
-            evidence_url
+            evidence_url,
+            evidence_type,
+            evidence_photo_url,
+            evidence_datetime_confirmed
           )
-          VALUES ($1, $2, $3, $4)
+          VALUES ($1, $2, $3, $4, $5, $6, $7)
         `,
-        [request.id, storedEvent.id, storedEvent.name, event.evidenceUrl],
+        [request.id, storedEvent.id, storedEvent.name, event.evidenceUrl, event.evidenceType, event.evidencePhotoUrl, event.evidenceDateTimeConfirmed],
       );
     }
 
@@ -997,6 +1032,9 @@ export async function listAttendanceRequests(
               'event_id', are.event_id,
               'event_name', are.event_name,
               'evidence_url', are.evidence_url,
+              'evidence_type', are.evidence_type,
+              'evidence_photo_url', are.evidence_photo_url,
+              'evidence_datetime_confirmed', are.evidence_datetime_confirmed,
               'created_at', are.created_at
             ) ORDER BY are.created_at, are.event_name
           ) FILTER (WHERE are.id IS NOT NULL),

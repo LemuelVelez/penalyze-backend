@@ -176,6 +176,9 @@ export type AttendanceRequestEventRecord = {
   event_id: string | null;
   event_name: string;
   evidence_url: string;
+  evidence_type: "rep_conversation" | "letter_with_rep_photo" | null;
+  evidence_photo_url: string | null;
+  evidence_datetime_confirmed: boolean;
   created_at: Date | string;
 };
 
