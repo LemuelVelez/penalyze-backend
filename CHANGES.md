@@ -1,3 +1,12 @@
+# Attendance discrepancies and masterlist status availability
+
+- Fall back to the deployed frontend origin when no valid origin is configured; preserve the existing credentialed CORS and request-origin checks. Configure reverse-proxy keep-alive and headers timeouts (65s and 66s defaults).
+- Read masterlist status with one pooled query, a five-second in-memory cache and shared in-flight reads; invalidate after committed masterlist writes, reconciliation, reassignment, canonical profile edits and school-year changes. A shared post-commit callback in `src/lib/db.ts` covers both regular and maintenance transactions without caching uncommitted state. The cache is process-local; other backend instances or external database writers are bounded by the five-second TTL. Skip the admin rebuild-job lookup when there is no active school year.
+- Release the discrepancy-list client once database reads finish, reuse its partial-name index and yield during masterlist indexing, group analysis, summary and paged suggestion scoring. Update final-attendance scoring and file scanning for the asynchronous index without changing discrepancy rules or response contracts.
+- Clean up duplicate `FRONTEND_ORIGINS` in `.env.example` and document optional server timeout overrides. No new dependencies, routes or migrations; no tests or builds run, as requested.
+
+---
+
 # Attendance Discrepancy Resolver + redundant processing removal
 
 ## Follow-up changes in this overlay

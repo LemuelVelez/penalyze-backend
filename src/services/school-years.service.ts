@@ -1,8 +1,9 @@
 import { PoolClient } from "pg";
 
 import { SchoolSemester, SchoolYearRecord } from "../database/model/schema.model";
-import { query, withTransaction } from "../lib/db";
+import { query, withTransaction, afterTransactionCommit } from "../lib/db";
 import { syncAbsencesForAttendanceRecordIds } from "./attendance.service";
+import { invalidateMasterlistStatusCache } from "./masterlist.service";
 
 export type SchoolYearInput = {
   name?: string;
@@ -170,6 +171,7 @@ export async function ensureSchoolYearForDate(
     [range.name, range.startsAt, range.endsAt],
   );
 
+  afterTransactionCommit(client, invalidateMasterlistStatusCache);
   return result.rows[0];
 }
 
@@ -187,6 +189,7 @@ async function setActiveSchoolYear(client: PoolClient, id: string) {
     [id],
   );
 
+  afterTransactionCommit(client, invalidateMasterlistStatusCache);
   return result.rows[0];
 }
 
@@ -301,6 +304,7 @@ export async function createSchoolYear(input: SchoolYearInput) {
       ],
     );
 
+    afterTransactionCommit(client, invalidateMasterlistStatusCache);
     return result.rows[0];
   });
 }
@@ -342,6 +346,7 @@ export async function activateSchoolYear(id: string) {
       [id],
     );
 
+    afterTransactionCommit(client, invalidateMasterlistStatusCache);
     return result.rows[0];
   });
 }
@@ -379,6 +384,7 @@ export async function updateSchoolYear(id: string, input: SchoolYearInput) {
       ],
     );
 
+    afterTransactionCommit(client, invalidateMasterlistStatusCache);
     return result.rows[0];
   });
 }
@@ -477,6 +483,7 @@ export async function deleteSchoolYear(
 
     await client.query("DELETE FROM school_years WHERE id = $1", [schoolYear.id]);
 
+    afterTransactionCommit(client, invalidateMasterlistStatusCache);
     return result;
   });
 }

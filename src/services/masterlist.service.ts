@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import type { PoolClient } from "pg";
 import * as XLSX from "xlsx";
 import type { MasterlistStatus, SchoolYearRecord, StudentMasterlistRecord, StudentMasterlistImportRecord, ParsedAttendanceRow, MaintenanceJob } from "../database/model/schema.model";
-import { pool, withTransaction } from "../lib/db";
+import { pool, withTransaction, afterTransactionCommit } from "../lib/db";
 import { getSchoolYearMetadataLabels, validateXlsxContainer, normalizeYearLevelKey, normalizeCollegeKey, getYearLevelKeySql, lockAttendanceAbsenceSync, refreshDerivedAttendanceResultsForSchoolYearsWithClient, refreshAttendanceFinalResultsWithClient, bumpDerivedResultVersionWithClient, processAttendanceChangeWithClient, prepareMasterlistDerivedRefresh, finishMasterlistDerivedRefresh, refreshPenaltyResultsForSchoolYearWithClient, listAttendanceFinalResults, listFinalAttendanceEventRoster, syncAbsencesForStudents, attendanceEventRosterScopeCteSql, attendanceEventParticipationCteSql } from "./attendance.service";
 import { getAttendanceRecordVisibilitySql } from "./attendance-result-visibility";
 import { normalizeAttendanceStudentKey, normalizeStudentNumberKey, normalizeNameKey, normalizeProgram, cleanProgram, collegeForProgram, parseStudentNumberParts, isPlaceholderStudentNumber, nameTokens, nameTokensAgree, nameKeysAgree, sharedNameTokenCount, nameTokenSignatures, repairNameMojibake, surnameTokensOverlap, joinedGivenNamesAgree, masterlistNameMatchRank, masterlistNameSignatures, studentIdSimilarity, programInitials } from "./masterlist-normalize";
@@ -59,14 +59,37 @@ export async function isMasterlistActiveForSchoolYear(client: PoolClient, school
   `, [schoolYearId ?? null, fallback?.eventId ?? null, fallback !== undefined, fallback?.eventIds ?? []]);
   return rows[0]?.active === true;
 }
-export async function getMasterlistStatus(): Promise<{ active: boolean; schoolYearId: string | null; schoolYearName: string | null; studentCount: number }> {
-  const client = await pool.connect();
-  try {
-    const year = (await client.query<SchoolYearRecord>("SELECT * FROM school_years WHERE is_active ORDER BY starts_at DESC LIMIT 1")).rows[0];
-    const active = await isMasterlistActiveForSchoolYear(client, year?.id);
-    const studentCount = active ? Number((await client.query<{ count: string }>("SELECT COUNT(*) AS count FROM student_masterlist WHERE school_year_id = $1", [year.id])).rows[0].count) : 0;
-    return { active, schoolYearId: year?.id ?? null, schoolYearName: year?.name ?? null, studentCount };
-  } finally { client.release(); }
+type MasterlistStatusResult = { active: boolean; schoolYearId: string | null; schoolYearName: string | null; studentCount: number };
+const MASTERLIST_STATUS_TTL_MS = 5_000;
+let masterlistStatusCache: { value: MasterlistStatusResult; expiresAt: number } | undefined;
+let masterlistStatusInFlight: Promise<MasterlistStatusResult> | undefined;
+let masterlistStatusGeneration = 0;
+export function invalidateMasterlistStatusCache() {
+  masterlistStatusGeneration++;
+  masterlistStatusCache = undefined;
+  masterlistStatusInFlight = undefined;
+}
+export async function getMasterlistStatus(): Promise<MasterlistStatusResult> {
+  if (masterlistStatusCache && masterlistStatusCache.expiresAt > Date.now()) return masterlistStatusCache.value;
+  if (masterlistStatusInFlight) return masterlistStatusInFlight;
+  const generation = masterlistStatusGeneration;
+  const request = pool.query<{ id: string; name: string; count: string }>(`
+    SELECT sy.id, sy.name, CASE WHEN public.is_masterlist_school_year(sy.id) THEN
+      (SELECT COUNT(*) FROM student_masterlist ml WHERE ml.school_year_id = sy.id) ELSE 0 END AS count
+    FROM (SELECT id, name FROM school_years WHERE is_active ORDER BY starts_at DESC LIMIT 1) sy
+  `).then(({ rows }) => {
+    // An older read must not repopulate the cache after a committed write.
+    if (generation !== masterlistStatusGeneration) return getMasterlistStatus();
+    const year = rows[0];
+    const studentCount = Number(year?.count ?? 0);
+    const value = { active: studentCount > 0, schoolYearId: year?.id ?? null, schoolYearName: year?.name ?? null, studentCount };
+    masterlistStatusCache = { value, expiresAt: Date.now() + MASTERLIST_STATUS_TTL_MS };
+    return value;
+  }).finally(() => {
+    if (generation === masterlistStatusGeneration) masterlistStatusInFlight = undefined;
+  });
+  masterlistStatusInFlight = request;
+  return request;
 }
 async function activeYear(client: PoolClient) {
   const year = (await client.query<SchoolYearRecord>("SELECT * FROM school_years WHERE is_active ORDER BY starts_at DESC LIMIT 1")).rows[0];
@@ -89,7 +112,9 @@ export async function loadMasterlist(client: PoolClient, schoolYearId: string, c
   const year = (await client.query<SchoolYearRecord>("SELECT * FROM school_years WHERE id=$1", [schoolYearId])).rows[0];
   const rows = isMasterlistSchoolYear(year) ? (await client.query<StudentMasterlistRecord>("SELECT * FROM student_masterlist WHERE school_year_id=$1", [schoolYearId])).rows : [];
   const index: MasterIndex = { rows, ids: new Map(), names: new Map(), tokens: new Map(), serials: new Map() };
+  let processed = 0;
   for (const row of rows) {
+    if (++processed % 200 === 0) await yieldChunk();
     row.name_key = normalizeNameKey(`${row.given_name} ${row.last_name}`);
     const parts = parseStudentNumberParts(row.student_number_key);
     if (parts) {
@@ -331,6 +356,7 @@ function reconciliationStage(phase: string): MasterlistProgress["stage"] {
 }
 export { reconciliationStage };
 async function reconcileStep(client: PoolClient, schoolYear: SchoolYearRecord, phase: string, cursor: ReconcileCursor, state: ReconcileState, rebuild: boolean, cache: MasterlistCache = new Map(), checkpointRefresh = false, fullAbsenceSync = true) {
+  afterTransactionCommit(client, invalidateMasterlistStatusCache);
   if (phase === "refresh_calculations") {
     phase = "refresh_penalties";
     delete state.refreshKeys;
@@ -934,6 +960,7 @@ export async function resumeMasterlistUpload(jobId:string,onProgress?:ProgressCa
         announced=true;
       }
       if (job.phase==="staged") {
+        afterTransactionCommit(client, invalidateMasterlistStatusCache);
         const source=(await client.query<{source_rows:SourceRow[];created_by:string|null}>("SELECT source_rows,created_by FROM student_masterlist_upload_jobs WHERE id=$1",[job.id])).rows[0];
         const imported=(await client.query<StudentMasterlistImportRecord>("INSERT INTO student_masterlist_imports(school_year_id,file_name,rows_total,rows_valid,rows_invalid,created_by) VALUES($1,$2,$3,$4,$5,$6) RETURNING *",[year.id,job.file_name,job.rows_total,job.rows_valid,job.rows_invalid,source.created_by])).rows[0];
         await client.query("DELETE FROM student_masterlist WHERE school_year_id=$1",[year.id]);
@@ -973,6 +1000,7 @@ export async function resumeMasterlistUpload(jobId:string,onProgress?:ProgressCa
       const imported=(await client.query<StudentMasterlistImportRecord>("UPDATE student_masterlist_imports SET summary=$2::jsonb WHERE id=$1 AND school_year_id=$3 RETURNING *",[job.import_id,JSON.stringify(saved.summary),year.id])).rows[0];
       if (!imported) throw new Error("The saved masterlist import no longer exists.");
       await client.query("DELETE FROM student_masterlist_upload_jobs WHERE id=$1",[job.id]);
+      afterTransactionCommit(client, invalidateMasterlistStatusCache);
       checkCancelled(isCancelled);
       return {done:true,result:{import:imported,schoolYear:year,summary:saved.summary}};
     });
@@ -992,6 +1020,7 @@ export const discardMasterlistUpload=(jobId:string)=>withTransaction(async clien
   if (!job || job.id!==jobId) throw bad("The saved upload changed. Refresh and try again.");
   if (job.phase!=="staged") throw bad("This upload has already published records. Resume it or use Delete masterlist to start over.");
   await client.query("DELETE FROM student_masterlist_upload_jobs WHERE id=$1",[job.id]);
+  afterTransactionCommit(client, invalidateMasterlistStatusCache);
   return {schoolYear:year,discardedRows:job.rows_valid};
 });
 
@@ -1014,6 +1043,7 @@ export const deleteMasterlist = (importId: string) => withTransaction(async clie
   const result = await client.query("DELETE FROM student_masterlist WHERE school_year_id=$1", [year.id]);
   if (pending) await client.query("DELETE FROM student_masterlist_upload_jobs WHERE id=$1",[pending.id]);
   await refreshDerivedAttendanceResultsForSchoolYearsWithClient(client, [year.id]);
+  afterTransactionCommit(client, invalidateMasterlistStatusCache);
   return { schoolYear: year, deletedRows: result.rowCount ?? 0 };
 });
 
@@ -1159,14 +1189,16 @@ export async function getFinalAttendance(f:MasterlistFilters, exportAll=false) {
     }) : pageFinals.map(r=>({student_number:r.student_id,name:r.name,last_name:null,given_name:null,middle_initial:null,program:r.program,year_level:r.year_level,college:r.college,attended_events:r.attended_events,expected_events:r.expected_events,total_absences:r.total_absences,attendance_status:r.attendance_status,event_details:eventValues(r,finalByUuid.get(r.id))}));
     const includeUnmatched=exportAll || f.includeUnmatched === true;
     const unmatched=includeUnmatched ? await loadUnmatched(client,schoolYear.id,index,f) : [];
-    if (includeUnmatched && exportAll) scoreUnmatched(index,unmatched);
+    if (includeUnmatched && exportAll) await scoreUnmatched(index,unmatched);
     const programRows=hasMasterlist ? index.rows : baseFinals;
     return {rows,total:hasMasterlist ? filteredMaster.length : filteredFinals.length,schoolYear,events,unmatched,unmatchedCount:includeUnmatched ? unmatched.length : null,hasMasterlist,programs:[...new Set(programRows.filter(r=>!f.college || normalizeCollegeKey(r.college)===normalizeCollegeKey(f.college)).map(r=>r.program).filter((p):p is string=>!!p))].sort()};
   }, exportAll);
 }
-export function buildPartialNameIndex(index: MasterIndex) {
+export async function buildPartialNameIndex(index: MasterIndex) {
       const partialTokens = new Map<string, Set<StudentMasterlistRecord>>();
+      let processed = 0;
       for (const master of index.rows) {
+        if (++processed % 200 === 0) await yieldChunk();
         for (const token of nameTokens(normalizeNameKey(`${master.last_name} ${master.given_name}`))) {
           for (const signature of nameTokenSignatures(token)) {
             const candidates = partialTokens.get(signature) ?? new Set<StudentMasterlistRecord>();
@@ -1177,7 +1209,7 @@ export function buildPartialNameIndex(index: MasterIndex) {
       }
   return partialTokens;
 }
-export function buildMasterlistSuggestions(index: MasterIndex, profile: Profile, partialTokens: ReturnType<typeof buildPartialNameIndex>) {
+export function buildMasterlistSuggestions(index: MasterIndex, profile: Profile, partialTokens: Awaited<ReturnType<typeof buildPartialNameIndex>>) {
           const college = normalizeCollegeKey(collegeForProgram(profile.program) ?? profile.college);
           const year = normalizeYearLevelKey(profile.yearLevel);
           const program = normalizeProgram(profile.program);
@@ -1240,9 +1272,13 @@ async function loadUnmatched(client: PoolClient, schoolYearId: string, index: Ma
     const filteredUnmatched=unmatched.filter(r=>(!f.college || normalizeCollegeKey(r.college)===normalizeCollegeKey(f.college)) && (!f.yearLevel || normalizeYearLevelKey(r.year_level)===normalizeYearLevelKey(f.yearLevel)) && (!f.program || normalizeProgram(r.program)===normalizeProgram(f.program)) && matchesSearch(r.student_id,r.name,f.search));
     return filteredUnmatched;
 }
-function scoreUnmatched(index: MasterIndex, rows: Awaited<ReturnType<typeof loadUnmatched>>) {
-  const partialTokens=buildPartialNameIndex(index);
-  for(const row of rows) row.suggestions=buildMasterlistSuggestions(index,{studentId:row.student_id,name:row.name,college:row.college,program:row.program,yearLevel:row.year_level},partialTokens);
+async function scoreUnmatched(index: MasterIndex, rows: Awaited<ReturnType<typeof loadUnmatched>>) {
+  const partialTokens=await buildPartialNameIndex(index);
+  let processed=0;
+  for(const row of rows) {
+    if (++processed % 10 === 0) await yieldChunk();
+    row.suggestions=buildMasterlistSuggestions(index,{studentId:row.student_id,name:row.name,college:row.college,program:row.program,yearLevel:row.year_level},partialTokens);
+  }
   return rows;
 }
 export async function getFinalAttendanceUnmatched(f: MasterlistFilters) {
@@ -1253,7 +1289,7 @@ export async function getFinalAttendanceUnmatched(f: MasterlistFilters) {
     const index=await loadMasterlist(client,schoolYear.id);
     const rows=await loadUnmatched(client,schoolYear.id,index,f);
     const offset=f.offset ?? 0;
-    return {rows:f.countOnly ? [] : scoreUnmatched(index,rows.slice(offset,offset+(f.limit ?? 50))),total:rows.length};
+    return {rows:f.countOnly ? [] : await scoreUnmatched(index,rows.slice(offset,offset+(f.limit ?? 50))),total:rows.length};
   });
 }
 export async function exportFinalAttendance(f:MasterlistFilters) {
@@ -1332,6 +1368,7 @@ export async function reassignStudentAttendanceWithClient(client: PoolClient,inp
     await client.query(`INSERT INTO students(student_id,name,year_level,program,college) SELECT $1,$2,$3,$4,$5 WHERE NOT EXISTS (${otherTermReferences("$1::text", "$6::uuid")}) ON CONFLICT ((LOWER(TRIM(student_id)))) DO UPDATE SET name=EXCLUDED.name,year_level=EXCLUDED.year_level,program=EXCLUDED.program,college=EXCLUDED.college,updated_at=NOW()`,[master.student_number,master.full_name,master.year_level,master.program,master.college,schoolYearId]);
     await client.query(`DELETE FROM students s WHERE public.masterlist_student_number_key(s.student_id)=ANY($2::text[]) AND NOT EXISTS (SELECT 1 FROM student_masterlist m WHERE m.school_year_id=$1 AND m.student_number_key=public.masterlist_student_number_key(s.student_id)) AND NOT EXISTS (${scopedTables.map(t=>`SELECT 1 FROM ${t} WHERE public.masterlist_student_number_key(student_id)=public.masterlist_student_number_key(s.student_id)`).join(" UNION ALL ")} UNION ALL SELECT 1 FROM attendance_student_event_overrides WHERE public.masterlist_student_number_key(student_key)=public.masterlist_student_number_key(s.student_id))`,[schoolYearId,oldKeys]);
     await client.query("SELECT set_config('penalyze.masterlist_school_year','',true)");
+    afterTransactionCommit(client, invalidateMasterlistStatusCache);
     return {studentNumber:master.student_number,name:master.full_name,recordsUpdated,studentIds:[...new Set([master.student_number,...previousKeys])].filter(id=>!isPlaceholderStudentNumber(id))};
 }
 export async function assertMasterlistReassignmentReady(client:PoolClient,schoolYearId:string) {

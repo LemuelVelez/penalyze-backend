@@ -224,6 +224,14 @@ export async function query<T extends QueryResultRow = QueryResultRow>(
   return retryTemporaryDnsFailure(() => pool.query<T>(text, params));
 }
 
+// Run cache invalidation only after the owning transaction has committed.
+const transactionCommitCallbacks = new WeakMap<PoolClient, Set<() => void>>();
+export function afterTransactionCommit(client: PoolClient, callback: () => void) {
+  const callbacks = transactionCommitCallbacks.get(client);
+  if (callbacks) callbacks.add(callback);
+  else callback();
+}
+
 async function transaction<T>(handler: (client: PoolClient) => Promise<T>, dedicated = false): Promise<T> {
   let lastError: unknown;
 
@@ -232,6 +240,8 @@ async function transaction<T>(handler: (client: PoolClient) => Promise<T>, dedic
 
     try {
       client = await retryTemporaryDnsFailure(() => (dedicated ? jobPool : pool).connect());
+      const commitCallbacks = new Set<() => void>();
+      transactionCommitCallbacks.set(client, commitCallbacks);
       await client.query("BEGIN");
       if (dedicated) {
         await client.query("SELECT set_config('statement_timeout', $1, true)", [`${jobStatementTimeoutMs}ms`]);
@@ -241,6 +251,10 @@ async function transaction<T>(handler: (client: PoolClient) => Promise<T>, dedic
       const result = await handler(client);
 
       await client.query("COMMIT");
+      for (const callback of commitCallbacks) {
+        try { callback(); }
+        catch (error) { console.error("Post-commit callback failed:", error); }
+      }
       return result;
     } catch (error) {
       lastError = error;
@@ -263,7 +277,7 @@ async function transaction<T>(handler: (client: PoolClient) => Promise<T>, dedic
       const delay = getRetryDelayMs(attempt);
       if (delay > 0) await wait(delay);
     } finally {
-      client?.release();
+      if (client) { transactionCommitCallbacks.delete(client); client.release(); }
     }
   }
 

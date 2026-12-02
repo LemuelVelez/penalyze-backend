@@ -1,6 +1,6 @@
 import { isPlaceholderStudentNumber, normalizeNameKey, normalizeAttendanceStudentKey, normalizeStudentNumberKey } from "./masterlist-normalize";
 import { addResultSearch, resultSort, resultPageRows, type ResultPageOptions } from "../lib/result-page";
-import { isMasterlistActiveForSchoolYear, applyMasterlistReconciliation, reconcileAttendanceRow, resolveStudentAgainstMasterlist, upsertMasterlistStudent, loadMasterlist, syncMasterlistAbsences, type MasterlistCache, type MasterlistProgress } from "./masterlist.service";
+import { invalidateMasterlistStatusCache, isMasterlistActiveForSchoolYear, applyMasterlistReconciliation, reconcileAttendanceRow, resolveStudentAgainstMasterlist, upsertMasterlistStudent, loadMasterlist, syncMasterlistAbsences, type MasterlistCache, type MasterlistProgress } from "./masterlist.service";
 import path from "path";
 import { createHash } from "crypto";
 import { TextDecoder } from "util";
@@ -25,7 +25,7 @@ import {
   SavedAttendanceImportResult,
   SchoolYearRecord,
 } from "../database/model/schema.model";
-import { pool, query, withTransaction } from "../lib/db";
+import { pool, query, withTransaction, afterTransactionCommit } from "../lib/db";
 import {
   haveConflictingAttendanceEventDates,
   haveConflictingAttendanceEventSessions,
@@ -10125,6 +10125,7 @@ export async function updateAttendanceFinalResultProfile(
         lastName, givenName, middleInitial, normalizeNameKey(`${givenName} ${lastName}`), fieldSet.has("yearLevel"),
         profile.yearLevel, normalizeYearLevelKey(profile.yearLevel), fieldSet.has("college"), profile.college,
         fieldSet.has("program"), profile.program]);
+      afterTransactionCommit(client, invalidateMasterlistStatusCache);
     } else {
       // The global legacy profile remains an input; source record writes below are semester-scoped.
       await client.query(`INSERT INTO students(student_id,name,year_level,college,program,institution)

@@ -166,13 +166,19 @@ function normalizeConfiguredOrigin(value: string): string {
 function parseAllowedOrigins(): string[] {
   const configured = [process.env.FRONTEND_ORIGINS, process.env.FRONTEND_URL, process.env.Frontend_URL];
   const list = configured.flatMap(value => (value ?? "").split(",")).map(value => value.trim()).filter(Boolean);
-  if (process.env.NODE_ENV !== "production") list.push(...DEFAULT_FRONTEND_ORIGINS);
   const origins = new Set<string>();
   for (const value of list) {
     try { origins.add(normalizeConfiguredOrigin(value)); }
     catch { console.warn("Ignoring invalid configured frontend origin."); }
   }
-  if (!origins.size) console.warn("No valid frontend origins configured; cross-origin API access is disabled.");
+  if (!origins.size) {
+    const fallback = "https://penalyze.jrmsu-tc.online";
+    origins.add(normalizeConfiguredOrigin(fallback));
+    console.warn(`No valid frontend origins configured; using fallback origin ${fallback}.`);
+  }
+  if (process.env.NODE_ENV !== "production") {
+    for (const value of DEFAULT_FRONTEND_ORIGINS) origins.add(normalizeConfiguredOrigin(value));
+  }
   return [...origins];
 }
 const ALLOWED_ORIGINS = parseAllowedOrigins();
@@ -631,7 +637,17 @@ if (
   console.warn("AttendanceRepository sync is not configured: set ATTENDANCE_REPOSITORY_URL and PENALYZE_INTEGRATION_KEY on penalyze-backend.");
 }
 
-app.listen(PORT, () => {
+function positiveTimeoutEnv(key: string, fallback: number, maximum: number) {
+  const value = Number(process.env[key] ?? fallback);
+  if (Number.isSafeInteger(value) && value > 0 && value <= maximum) return value;
+  console.warn(`Ignoring invalid ${key}; using ${fallback} ms.`);
+  return fallback;
+}
+const keepAliveTimeout = positiveTimeoutEnv("SERVER_KEEP_ALIVE_TIMEOUT_MS", 65_000, 2_147_482_647);
+const configuredHeadersTimeout = positiveTimeoutEnv("SERVER_HEADERS_TIMEOUT_MS", 66_000, 2_147_483_647);
+const headersTimeout = configuredHeadersTimeout > keepAliveTimeout ? configuredHeadersTimeout : Math.max(66_000, keepAliveTimeout + 1_000);
+if (configuredHeadersTimeout <= keepAliveTimeout) console.warn(`SERVER_HEADERS_TIMEOUT_MS must exceed SERVER_KEEP_ALIVE_TIMEOUT_MS; using ${headersTimeout} ms.`);
+const server = app.listen(PORT, () => {
   console.log(`Server running on http://localhost:${PORT}`);
   void recoverMaintenanceJobs()
     .catch(error => console.error("Maintenance recovery failed:", error));
@@ -650,3 +666,5 @@ app.listen(PORT, () => {
   };
   setTimeout(() => { void sweepApprovedAttendance(); }, 60_000).unref();
 });
+server.keepAliveTimeout = keepAliveTimeout;
+server.headersTimeout = headersTimeout;
