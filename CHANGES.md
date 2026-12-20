@@ -1,3 +1,34 @@
+# School-year clean slate on switch
+
+- **1. Duplicate term creation:** `penalyze-backend/src/services/school-years.service.ts` rejects an existing name/semester with HTTP 409 instead of reusing the row; keeps active-term deactivation transactional and preserves the date-based upsert.
+- **2. Active-term writes:** `penalyze-backend/src/services/attendance.service.ts` resolves missing school-year IDs to the active row first, retaining date-based fallback and existing explicit/event scopes. The fines resolver is unchanged.
+- **3. Dashboard cache:** `penalyze-backend/src/services/attendance.service.ts` exports `clearDashboardOverviewCache`, clears both maps, and prevents invalidated in-flight computations from repopulating the cache or removing a newer computation. `penalyze-backend/src/services/school-years.service.ts` registers post-commit invalidation for create, update, activate, delete, delete-records, assign-current and transfer operations, including masterlist invalidation where the supplied code lacked it. Internal activation also invalidates the dashboard cache.
+- **4. Active-term refresh:** `penalyze/src/api/schoolYears.ts` dispatches `penalyze:school-year-changed` after each of the seven successful mutations. The following components listen, clear term-specific state and reload the active scope; existing historical selection and omitted-scope API behavior are retained:
+  - `penalyze/src/pages/main/attendance.tsx` — rows, events, imports, pagination and review state; recent saved imports now explicitly send the selected term rather than fetching all terms; repository review closes on a switch.
+  - `penalyze/src/pages/main/events.tsx` — events, duplicates, exemptions, selections and pagination.
+  - `penalyze/src/pages/main/manual-attendance.tsx` — records, event choices, selections and pagination.
+  - `penalyze/src/pages/main/fines.tsx` — penalty results, colleges, detail state and pagination; shared penalty rules retained.
+  - `penalyze/src/pages/main/dashboard.tsx` — attendance, imports, charts and fine summary.
+  - `penalyze/src/pages/main/final-attendance.tsx` — year revision, final/unmatched/corrected rows and counts, pagination and detail state.
+  - `penalyze/src/pages/main/masterlist.tsx` — active term discovery, rows, summary and pagination; wait for an active ID before querying.
+  - `penalyze/src/pages/main/attendance-requests.tsx` — requests, selections, review state, pagination and year discovery.
+  - `penalyze/src/pages/main/attendance-discrepancies.tsx` — saved rows, counts, pagination, scan and review state.
+  - `penalyze/src/components/layout.tsx` — restart discrepancy and pending-request badge reads and refresh masterlist status. `penalyze/src/api/attendanceRequests.ts` adds optional school-year scope to the badge helper; the existing scoped list response is counted without changing the API response contract.
+  - `penalyze-backend/src/services/masterlist.service.ts` honors the existing explicit schoolYearId filter when listing masterlist rows; the omitted-filter behavior and `isMasterlistSchoolYear` rule are unchanged. Attendance reconciliation searches pass their explicit term.
+- **5. Attendance Requests default:** `penalyze/src/pages/main/attendance-requests.tsx` resolves school years before its first request fetch. An unresolved selection is distinct from explicit All; default to the active ID, or All only if no active term exists. Historical and All filters remain available.
+
+No automatic record assignment, transfer or deletion; no changes to migrations, dependencies, routes, response shapes, public lookup, shared data or masterlist eligibility rules. Historical filters remain as provided by the existing pages, with History retaining historical data access. The notification is an in-window event, not cross-tab synchronization. No tests, builds, npm, tsc, vite or linters were run, as requested.
+
+- [x] 1. Duplicate term creation — Done
+- [x] 2. Active-term write resolution — Done
+- [x] 3. Dashboard cache invalidation — Done
+- [x] 4. School-year change event and page refresh — Done
+- [x] 5. Attendance Requests active-term default — Done
+
+Status: 100% complete execution.
+
+---
+
 # Attendance discrepancies and masterlist status availability
 
 - Fall back to the deployed frontend origin when no valid origin is configured; preserve the existing credentialed CORS and request-origin checks. Configure reverse-proxy keep-alive and headers timeouts (65s and 66s defaults).

@@ -1669,6 +1669,11 @@ async function resolveSchoolYearId(
     return result.rows[0].id;
   }
 
+  const active = await client.query<SchoolYearRecord>(
+    "SELECT * FROM school_years WHERE is_active = TRUE ORDER BY starts_at DESC LIMIT 1",
+  );
+  if (active.rows[0]) return active.rows[0].id;
+
   return (await ensureSchoolYearForDate(client, dateValues)).id;
 }
 
@@ -7258,6 +7263,11 @@ const DASHBOARD_OVERVIEW_TTL_MS = 30_000;
 const dashboardOverviewCache = new Map<string, { expiresAt: number; value: AttendanceDashboardOverview }>();
 const dashboardOverviewInFlight = new Map<string, Promise<AttendanceDashboardOverview>>();
 
+export function clearDashboardOverviewCache() {
+  dashboardOverviewCache.clear();
+  dashboardOverviewInFlight.clear();
+}
+
 export function getAttendanceDashboardOverview(
   schoolYearId?: string,
 ): Promise<AttendanceDashboardOverview> {
@@ -7271,9 +7281,9 @@ export function getAttendanceDashboardOverview(
   const inFlight = dashboardOverviewInFlight.get(key);
   if (inFlight) return inFlight;
 
-  const computation = computeAttendanceDashboardOverview(schoolYearId)
+  const computation: Promise<AttendanceDashboardOverview> = computeAttendanceDashboardOverview(schoolYearId)
     .then((value) => {
-      if (value.partial !== true) {
+      if (value.partial !== true && dashboardOverviewInFlight.get(key) === computation) {
         dashboardOverviewCache.set(key, {
           expiresAt: Date.now() + DASHBOARD_OVERVIEW_TTL_MS,
           value,
@@ -7282,7 +7292,9 @@ export function getAttendanceDashboardOverview(
       return value;
     })
     .finally(() => {
-      dashboardOverviewInFlight.delete(key);
+      if (dashboardOverviewInFlight.get(key) === computation) {
+        dashboardOverviewInFlight.delete(key);
+      }
     });
 
   dashboardOverviewInFlight.set(key, computation);

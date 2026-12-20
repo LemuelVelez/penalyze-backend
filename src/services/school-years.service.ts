@@ -2,7 +2,7 @@ import { PoolClient } from "pg";
 
 import { SchoolSemester, SchoolYearRecord } from "../database/model/schema.model";
 import { query, withTransaction, afterTransactionCommit } from "../lib/db";
-import { syncAbsencesForAttendanceRecordIds } from "./attendance.service";
+import { clearDashboardOverviewCache, syncAbsencesForAttendanceRecordIds } from "./attendance.service";
 import { invalidateMasterlistStatusCache } from "./masterlist.service";
 
 export type SchoolYearInput = {
@@ -190,6 +190,7 @@ async function setActiveSchoolYear(client: PoolClient, id: string) {
   );
 
   afterTransactionCommit(client, invalidateMasterlistStatusCache);
+  afterTransactionCommit(client, clearDashboardOverviewCache);
   return result.rows[0];
 }
 
@@ -279,6 +280,13 @@ export async function createSchoolYear(input: SchoolYearInput) {
   const cleanInput = parseSchoolYearInput(input);
 
   return withTransaction(async (client) => {
+    const duplicateMessage = "That school year and semester already exists. Select it in the list instead of creating it again.";
+    const existing = await client.query<SchoolYearRecord>(
+      "SELECT * FROM school_years WHERE name = $1 AND semester = $2 LIMIT 1",
+      [cleanInput.name, cleanInput.semester],
+    );
+    if (existing.rows[0]) throw createValidationError(duplicateMessage, 409);
+
     if (cleanInput.isActive) {
       await client.query("UPDATE school_years SET is_active = FALSE WHERE is_active = TRUE");
     }
@@ -287,12 +295,6 @@ export async function createSchoolYear(input: SchoolYearInput) {
       `
         INSERT INTO school_years (name, semester, starts_at, ends_at, is_active)
         VALUES ($1, $2, $3, $4, $5)
-        ON CONFLICT (name, semester)
-        DO UPDATE SET
-          starts_at = EXCLUDED.starts_at,
-          ends_at = EXCLUDED.ends_at,
-          is_active = EXCLUDED.is_active,
-          updated_at = NOW()
         RETURNING *
       `,
       [
@@ -302,9 +304,16 @@ export async function createSchoolYear(input: SchoolYearInput) {
         cleanInput.endsAt,
         cleanInput.isActive,
       ],
-    );
+    ).catch((error: unknown) => {
+      if ((error as { code?: string; constraint?: string })?.code === "23505" &&
+          (error as { constraint?: string })?.constraint?.includes("name")) {
+        throw createValidationError(duplicateMessage, 409);
+      }
+      throw error;
+    });
 
     afterTransactionCommit(client, invalidateMasterlistStatusCache);
+    afterTransactionCommit(client, clearDashboardOverviewCache);
     return result.rows[0];
   });
 }
@@ -347,6 +356,7 @@ export async function activateSchoolYear(id: string) {
     );
 
     afterTransactionCommit(client, invalidateMasterlistStatusCache);
+    afterTransactionCommit(client, clearDashboardOverviewCache);
     return result.rows[0];
   });
 }
@@ -385,6 +395,7 @@ export async function updateSchoolYear(id: string, input: SchoolYearInput) {
     );
 
     afterTransactionCommit(client, invalidateMasterlistStatusCache);
+    afterTransactionCommit(client, clearDashboardOverviewCache);
     return result.rows[0];
   });
 }
@@ -484,6 +495,7 @@ export async function deleteSchoolYear(
     await client.query("DELETE FROM school_years WHERE id = $1", [schoolYear.id]);
 
     afterTransactionCommit(client, invalidateMasterlistStatusCache);
+    afterTransactionCommit(client, clearDashboardOverviewCache);
     return result;
   });
 }
@@ -619,6 +631,8 @@ export async function transferSchoolYearRecords(
       await syncAbsencesForAttendanceRecordIds(client, Array.from(affectedRecordIds));
     }
 
+    afterTransactionCommit(client, invalidateMasterlistStatusCache);
+    afterTransactionCommit(client, clearDashboardOverviewCache);
     return {
       targetSchoolYear,
       eventsUpdated: Number(eventUpdate.rowCount ?? 0),
@@ -710,6 +724,8 @@ export async function assignCurrentRecordsToSchoolYear(
       [schoolYear.id],
     );
 
+    afterTransactionCommit(client, invalidateMasterlistStatusCache);
+    afterTransactionCommit(client, clearDashboardOverviewCache);
     return {
       schoolYear,
       eventsUpdated: Number(eventUpdate.rowCount ?? 0),
@@ -729,6 +745,9 @@ export async function deleteSchoolYearRecords(
   return withTransaction(async (client) => {
     const schoolYear = await getSchoolYearById(client, schoolYearId);
 
-    return deleteSchoolYearLinkedRecords(client, schoolYear);
+    const result = await deleteSchoolYearLinkedRecords(client, schoolYear);
+    afterTransactionCommit(client, invalidateMasterlistStatusCache);
+    afterTransactionCommit(client, clearDashboardOverviewCache);
+    return result;
   });
 }

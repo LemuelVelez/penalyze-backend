@@ -1065,7 +1065,7 @@ const sortRows = <T extends {college:string|null;program:string|null;year_level:
 export async function listMasterlist(f:MasterlistFilters) {
   const client=await pool.connect(); try {
     const years=(await client.query<SchoolYearRecord>("SELECT * FROM school_years ORDER BY is_active DESC, starts_at DESC")).rows;
-    const schoolYear=years.find(isMasterlistSchoolYear) ?? null;
+    const schoolYear=years.find(year => (!f.schoolYearId || year.id === f.schoolYearId) && isMasterlistSchoolYear(year)) ?? null;
     const params: unknown[] = [schoolYear?.id ?? null];
     const where = ["school_year_id=$1::uuid"];
     const add = (value: unknown) => { params.push(value); return `$${params.length}`; };
