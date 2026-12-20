@@ -48,6 +48,8 @@ type RepositoryUpload = {
   eventAt?: string | null;
   uploadedAt?: string;
   schoolYear?: string;
+  schoolYearId?: string;
+  semester?: string;
   updatedAt?: string;
   penalyzeStatus: "untracked" | "pending" | "uploaded" | "outdated";
   penalyzeImportId?: string | null;
@@ -196,6 +198,7 @@ export async function listRepositoryUploads(req: AuthenticatedRequest, res: Resp
       const { starts_at, ends_at } = schoolYear;
       const formatter = new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Manila", year: "numeric", month: "2-digit", day: "2-digit" });
       uploads = uploads.filter((upload) => {
+        if (upload.schoolYearId) return upload.schoolYearId === schoolYearId;
         const value = upload.eventAt ?? upload.uploadedAt;
         if (!value) return false;
         const date = new Date(value);
