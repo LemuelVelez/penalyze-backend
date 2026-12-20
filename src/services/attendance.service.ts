@@ -4265,6 +4265,65 @@ export async function saveAttendanceRowsWithClient(
   };
 }
 
+// Delta imports reuse the saved event and import, including its college scope.
+// This runs inside the maintenance primary transaction and its attendance lock.
+export async function saveRepositoryDeltaWithClient(
+  client: PoolClient, importId: string, preview: AttendancePreviewResult,
+  uploadedBy: string | undefined, onProgress: AttendanceImportProgressCallback,
+): Promise<SavedAttendanceImportResult | null> {
+  const locked = await client.query<AttendanceImportRecord>(
+    "SELECT * FROM attendance_imports WHERE id=$1 AND status='saved' AND deleted_at IS NULL FOR UPDATE", [importId],
+  );
+  const existing = locked.rows[0];
+  if (!existing?.college_label) {
+    throw createValidationError("The linked saved import must have an assigned college before importing new rows.", 409);
+  }
+  const recorded = await client.query<{student_id:string; event_id:string|null; name:string; masterlist_original:ParsedAttendanceRow["masterlist_original"]}>(
+    "SELECT student_id, event_id, name, masterlist_original FROM attendance_records WHERE import_id=$1", [importId],
+  );
+  // A row-reviewed import can have a null header event even when every row
+  // was assigned to the same event. Only reuse an unambiguous assignment.
+  const eventIds = new Set(recorded.rows.map(row => row.event_id));
+  const eventId = existing.event_id ?? (eventIds.size === 1 ? recorded.rows[0]?.event_id : null);
+  if (!eventId || recorded.rows.some(row => row.event_id !== eventId)) {
+    throw createValidationError("The linked import contains multiple events or has no unambiguous event assignment. Review the workbook separately.", 409);
+  }
+  const event = await getAttendanceEventById(client, eventId);
+  if (!event) throw createValidationError("The linked attendance event no longer exists.", 409);
+  const schoolYearId = event.school_year_id ?? existing.school_year_id ?? await resolveSchoolYearId(client, undefined, [event.event_start_at, event.event_end_at]);
+  const scoped = applyReviewedRowEvents(scopeAttendancePreviewToCollege(preview, existing.college_label), {});
+  // Keep the existing placeholder-name distinction: placeholder IDs are not
+  // unique student identities, even though their normalized numbers match.
+  const studentKey = (id: string, name: string) => {
+    const key = normalizeAttendanceStudentKey(id);
+    return key && (isPlaceholderStudentNumber(id) ? JSON.stringify([key, normalizeNameKey(name)]) : key);
+  };
+  const seen = new Set(recorded.rows.map(row => studentKey(row.student_id, row.name)).filter(Boolean));
+  // A previously reviewed/corrected source row may have a different saved ID.
+  const originalKey = (id: string, name: string) => JSON.stringify([normalizeAttendanceStudentKey(id), normalizeNameKey(name)]);
+  const seenOriginal = new Set(recorded.rows.flatMap(row => row.masterlist_original
+    ? [originalKey(row.masterlist_original.studentId, row.masterlist_original.name)] : []));
+  const cache: MasterlistCache = new Map();
+  const rows: ParsedAttendanceRow[] = [];
+  for (const row of scoped.rows) {
+    const corrected = await reconcileAttendanceRow(client, schoolYearId, row, cache);
+    const key = studentKey(corrected.studentId, corrected.name);
+    if (seenOriginal.has(originalKey(row.studentId, row.name)) || (key && seen.has(key))) continue;
+    if (!key || corrected.errors.length) {
+      throw createValidationError(`Row ${row.rowNumber} in ${preview.fileName} needs review before importing new rows.`, 409);
+    }
+    seen.add(key);
+    rows.push(corrected);
+  }
+  if (!rows.length) return null;
+  const deltaPreview = { ...scoped, rows, rowsTotal: rows.length, rowsValid: rows.length, rowsInvalid: 0 };
+  return saveAttendanceRowsWithClient(client, {
+    resumeImportId: importId, eventId: event.id, schoolYearId: event.school_year_id ?? undefined, college: existing.college_label,
+    fileName: existing.file_name, fileType: existing.file_type, rows, uploadedBy,
+    deferDerivedRefresh: true, onProgress,
+  }, deltaPreview, cache, true);
+}
+
 export async function planCommittedImportMaintenance(client:PoolClient,imports:SavedAttendanceImportResult[],_onProgress?: (progress: MasterlistProgress) => void) {
   const masterlistCache: MasterlistCache = new Map();
   const scopes:MaintenanceRefreshScope[]=[];

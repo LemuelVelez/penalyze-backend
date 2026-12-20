@@ -1,11 +1,11 @@
-import { savePreparedAttendanceFilesWithClient, saveAttendanceRowsWithClient, planCommittedImportMaintenance, finishCommittedImportMaintenance, type PreparedAttendanceFiles, type AttendanceBatchSaveResult } from "./attendance.service";
-import type { AttendanceImportProgress, SavedAttendanceImportResult, FineRecord } from "../database/model/schema.model";
+import { savePreparedAttendanceFilesWithClient, saveAttendanceRowsWithClient, saveRepositoryDeltaWithClient, planCommittedImportMaintenance, finishCommittedImportMaintenance, type PreparedAttendanceFiles, type AttendanceBatchSaveResult } from "./attendance.service";
+import type { AttendanceImportProgress, AttendancePreviewResult, SavedAttendanceImportResult, FineRecord } from "../database/model/schema.model";
 import { reviewAttendanceRequest, reviewAttendanceRequestGroup, type AttendanceRequestReviewProgress } from "./attendance-requests.service";
 import type { PoolClient } from "pg";
 import type { MaintenanceJob } from "../database/model/schema.model";
 import { createEventCollegeExemptions, createEventYearLevelExemptions, deleteEventExemptionsByIds, saveManualAttendanceRecords, writeStudentEventAttendancesWithClient, planStudentEventRefreshKeys, planScopedStudentRefreshKeys, isMasterlistDerivedRefreshScope, prepareMasterlistDerivedRefresh, finishMasterlistDerivedRefresh, readRefreshedAttendanceFinalResultsWithClient, refreshAttendanceFinalResultsWithClient, refreshPenaltyResultsForSchoolYearWithClient, bumpDerivedResultVersionWithClient, repairFinalResultConsistency, resolveUnattachedAttendanceEventIdsWithClient, syncAbsencesForStudents, type MaintenanceRefreshScope, type StudentEventAttendanceChange } from "./attendance.service";
 import type { JobHandler } from "./maintenance-jobs.service";
-import { finishRepositoryImportSource, verifyRepositoryImportSources, type RepositoryImportSource } from "../controller/penalyze-sync.controller";
+import { finishRepositoryImportSource, verifyRepositoryImportSources, type RepositoryImportSource, type RepositoryDeltaResult } from "../controller/penalyze-sync.controller";
 
 type DerivedOptions = Parameters<typeof refreshAttendanceFinalResultsWithClient>[1] & {importId?:string};
 type RepairOptions = Parameters<typeof repairFinalResultConsistency>[0];
@@ -83,11 +83,18 @@ export function attendanceMaintenanceHandler(kind:string):JobHandler {
           if(input.repositorySources?.length) await verifyRepositoryImportSources(input.repositorySources,prepared.files.map(file=>file.originalname));
           state.result=await savePreparedAttendanceFilesWithClient(client,prepared,report,true);
         }
+        else if (input.operation === "repository_delta") {
+          const body = input.body as unknown as {importId:string;preview:AttendancePreviewResult;actor:string};
+          const source = input.repositorySources?.[0];
+          if (!source || source.deltaImportId !== body.importId) throw validation("Saved repository source mapping is incomplete.");
+          await verifyRepositoryImportSources([source], [body.preview.fileName]);
+          state.result = await saveRepositoryDeltaWithClient(client, body.importId, body.preview, job.created_by ?? undefined, report);
+        }
         else {
           const prepared=input.body as unknown as {input:Parameters<typeof saveAttendanceRowsWithClient>[1];preview:Parameters<typeof saveAttendanceRowsWithClient>[2]};
           state.result=await saveAttendanceRowsWithClient(client,{...prepared.input,deferDerivedRefresh:true,onProgress:report},prepared.preview,new Map(),true);
         }
-        const imports=input.operation==="files"?(state.result as AttendanceBatchSaveResult).files.flatMap(file=>file.result?[file.result]:[]):[state.result as SavedAttendanceImportResult];
+        const imports=input.operation==="files"?(state.result as AttendanceBatchSaveResult).files.flatMap(file=>file.result?[file.result]:[]):state.result?[state.result as SavedAttendanceImportResult]:[];
         const savedRecords = imports.reduce((sum, item) => sum + item.savedRecords.length, 0);
         const totalRows = imports.reduce((sum, item) => sum + item.rowsTotal, 0);
         state.scopes=await planCommittedImportMaintenance(client,imports,progress => {
@@ -114,18 +121,34 @@ export function attendanceMaintenanceHandler(kind:string):JobHandler {
       percent=kind === "request_group_review" && !state.scopes.length ? 95 : 25;message="Primary changes saved.";
     } else if(phase === "finalize") {
       if(kind==="attendance_import_save"){
-        const imports=input.operation==="files"?(state.result as AttendanceBatchSaveResult).files.flatMap(file=>file.result?[file.result]:[]):[state.result as SavedAttendanceImportResult];
+        const imports=input.operation==="files"?(state.result as AttendanceBatchSaveResult).files.flatMap(file=>file.result?[file.result]:[]):state.result?[state.result as SavedAttendanceImportResult]:[];
         await finishCommittedImportMaintenance(client,imports,state.fines??[]);
         if(input.operation==="files"){const batch=state.result as AttendanceBatchSaveResult;batch.finesCreated=imports.reduce((sum,item)=>sum+item.createdFines.length,0);batch.syncWarnings=[];}
-        else (state.result as SavedAttendanceImportResult).syncWarnings=[];
+        else if(state.result) (state.result as SavedAttendanceImportResult).syncWarnings=[];
       }
       if(kind === "final_result_event_batch" && state.result && typeof state.result === "object") {
         state.result={...state.result,requiresTableRefresh:state.scopes.length>0 && (state.refreshKeys === null || (state.refreshKeys?.length??0)>1)};
       }
-      if(kind === "attendance_import_save" && input.operation === "files" && input.repositorySources?.length) {
+      if(kind === "attendance_import_save" && ["files", "repository_delta"].includes(input.operation) && input.repositorySources?.length) {
         phase="repository_status";state.repositoryOffset=0;percent=95;
         message="Attendance results synchronized. Updating repository statuses.";
       } else {done=true;percent=100;message="Attendance operation completed.";}
+    } else if(phase === "repository_status" && kind === "attendance_import_save" && input.operation === "repository_delta") {
+      const body = input.body as unknown as {importId:string;preview:AttendancePreviewResult;actor:string};
+      const source = input.repositorySources?.[0];
+      if (!source || source.deltaImportId !== body.importId) throw validation("Saved repository source mapping is incomplete.");
+      const linked = await client.query("SELECT id FROM attendance_imports WHERE id=$1 AND status='saved' AND deleted_at IS NULL FOR UPDATE", [body.importId]);
+      const saved = state.result as SavedAttendanceImportResult | null;
+      const addedRows = saved?.savedRecords.length ?? 0;
+      const note = saved?.rowsTotal ? `Appended ${addedRows} new rows from scanner re-sync` : "Reconfirmed after scanner re-sync; no new rows";
+      const warning = linked.rows.length
+        ? await finishRepositoryImportSource(source, body.preview.fileName, body.importId, body.actor, note)
+        : `${body.preview.fileName}: The linked saved import no longer exists; repository status was not updated.`;
+      const result: RepositoryDeltaResult = { uploadId: source.uploadId, penalyzeImportId: body.importId, addedRows, syncWarnings: warning ? [warning] : [] };
+      state.result = result;
+      state.repositoryOffset = 1;
+      done=true;percent=100;
+      message=warning ? "Attendance synchronized; repository status needs review." : "Attendance and repository statuses synchronized.";
     } else if(phase === "repository_status" && kind === "attendance_import_save") {
       const sources=input.repositorySources ?? [];
       const batch=state.result as AttendanceBatchSaveResult;

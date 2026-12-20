@@ -1,6 +1,9 @@
 import { NextFunction, Response } from "express";
 import type { AuthenticatedRequest } from "./auth.controller";
 import { query } from "../lib/db";
+import { previewAttendanceFileBase } from "../services/attendance.service";
+import { runSubmittedJob } from "../services/maintenance-jobs.service";
+import type { AttendanceImportRecord } from "../database/model/schema.model";
 
 // The integration key is held exclusively by this backend, never the browser.
 const REPOSITORY_BASE = (process.env.ATTENDANCE_REPOSITORY_URL || process.env.AttendanceRepository_URL || "")
@@ -36,14 +39,15 @@ async function readBoundedResponse(response: globalThis.Response, maxBytes: numb
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
 type SyncAction = "pending" | "uploaded" | "reset";
-export type RepositoryImportSource = { uploadId: string; updatedAt: string };
+export type RepositoryImportSource = { uploadId: string; updatedAt: string; deltaImportId?: string };
+export type RepositoryDeltaResult = { uploadId: string; penalyzeImportId: string; addedRows: number; syncWarnings: string[] };
 
 type RepositoryUpload = {
   id: string;
   originalName: string;
   updatedAt?: string;
   penalyzeStatus: "untracked" | "pending" | "uploaded" | "outdated";
-  penalyzeImportId?: string;
+  penalyzeImportId?: string | null;
 };
 
 function savedAttendanceFilenameKey(filename: string): string {
@@ -110,7 +114,9 @@ export async function verifyRepositoryImportSources(sources: RepositoryImportSou
     const workbook = uploads.find(item => item.id === source.uploadId);
     if (!workbook || !workbook.updatedAt || Date.parse(workbook.updatedAt) !== Date.parse(source.updatedAt) ||
       savedAttendanceFilenameKey(workbook.originalName) !== savedAttendanceFilenameKey(fileNames[index] ?? "") ||
-      workbook.penalyzeStatus === "uploaded") {
+      (source.deltaImportId
+        ? workbook.penalyzeStatus !== "outdated" || workbook.penalyzeImportId !== source.deltaImportId || workbook.updatedAt !== source.updatedAt
+        : workbook.penalyzeStatus === "uploaded" || (workbook.penalyzeStatus === "outdated" && !!workbook.penalyzeImportId))) {
       throw Object.assign(new Error(`${fileNames[index]}: Workbook changed or is already uploaded. Discard this unsaved job and review its current status.`), {statusCode:409,expose:true});
     }
   }
@@ -118,23 +124,32 @@ export async function verifyRepositoryImportSources(sources: RepositoryImportSou
 
 // Verify the source revision before associating an import with a repository file.
 // A status update can be replayed after a lost response or database rollback.
-export async function finishRepositoryImportSource(source: RepositoryImportSource, fileName: string, importId: string, actor: string): Promise<string | null> {
+export async function finishRepositoryImportSource(source: RepositoryImportSource, fileName: string, importId: string, actor: string, note = "Reviewed and imported from Repository sync"): Promise<string | null> {
   const workbook = (await getRepositoryUploads()).find(item => item.id === source.uploadId);
   if (!workbook || savedAttendanceFilenameKey(workbook.originalName) !== savedAttendanceFilenameKey(fileName)) {
     return `${fileName}: Repository workbook was removed or renamed; saved attendance was not reimported.`;
   }
-  if (workbook.penalyzeStatus === "uploaded" && workbook.penalyzeImportId === importId) return null;
-  if (!workbook.updatedAt || Date.parse(workbook.updatedAt) !== Date.parse(source.updatedAt)) {
+  if (source.deltaImportId && (source.deltaImportId !== importId || workbook.penalyzeImportId !== importId ||
+    !["uploaded", "outdated"].includes(workbook.penalyzeStatus))) {
+    return `${fileName}: Repository workbook is no longer linked to this import; its status was not updated.`;
+  }
+  if (workbook.penalyzeStatus === "uploaded" && workbook.penalyzeImportId === importId &&
+    (!source.deltaImportId || workbook.updatedAt === source.updatedAt)) return null;
+  if (!workbook.updatedAt || Date.parse(workbook.updatedAt) !== Date.parse(source.updatedAt) ||
+    (source.deltaImportId && workbook.updatedAt !== source.updatedAt)) {
     return `${fileName}: Repository workbook changed since review; its status was not updated. Review the new revision separately.`;
   }
   if (workbook.penalyzeStatus === "uploaded") {
     if (!workbook.penalyzeImportId) return null;
     return `${fileName}: Repository workbook is already linked to a different import; verify its status manually.`;
   }
+  if (workbook.penalyzeStatus === "outdated" && workbook.penalyzeImportId && workbook.penalyzeImportId !== importId) {
+    return `${fileName}: Repository workbook is already linked to a different import; its status was not updated.`;
+  }
   const response = await repositoryRequest("/uploaded", {
     method: "POST",
     body: JSON.stringify({ uploadIds: [source.uploadId], penalyzeImportId: importId, markedBy: actor,
-      note: "Reviewed and imported from Repository sync" }),
+      note, ...(source.deltaImportId ? { expectedUpdatedAt: source.updatedAt } : {}) }),
   });
   const payload = await response.json() as { uploadIds?: string[] };
   if (!payload.uploadIds?.includes(source.uploadId)) throw new Error("Repository did not confirm the uploaded status. Resume to retry this checkpoint.");
@@ -225,6 +240,52 @@ export function changeRepositorySync(action: SyncAction) {
       res.json({ data: { uploadIds: payload.uploadIds }, message: `Repository records marked ${action}.` });
     } catch (error) { errorResponse(error, res, next); }
   };
+}
+
+// Append only previously unrecorded students to an explicitly linked import.
+export async function importRepositoryDelta(req: AuthenticatedRequest, res: Response, next: NextFunction) {
+  const uploadId = req.body?.uploadId;
+  if (typeof uploadId !== "string" || !UUID.test(uploadId)) {
+    res.status(400).json({ message: "Provide a valid repository upload ID." });
+    return;
+  }
+  try {
+    const workbook = (await getRepositoryUploads()).find(item => item.id === uploadId);
+    if (!workbook || workbook.penalyzeStatus !== "outdated" || !workbook.penalyzeImportId ||
+        !UUID.test(workbook.penalyzeImportId) || !workbook.updatedAt || !Number.isFinite(Date.parse(workbook.updatedAt))) {
+      res.status(409).json({ message: "Only outdated workbooks linked to a saved Penalyze import can import new rows." });
+      return;
+    }
+    const penalyzeImportId = workbook.penalyzeImportId;
+    const existing = (await query<AttendanceImportRecord>(
+      "SELECT * FROM attendance_imports WHERE id=$1 AND status='saved' AND deleted_at IS NULL", [penalyzeImportId],
+    )).rows[0];
+    if (!existing || !existing.college_label) {
+      res.status(409).json({ message: "The linked saved import could not be found or has no assigned college." });
+      return;
+    }
+    const openImport = await query<{ id: string }>(`SELECT id FROM maintenance_jobs
+      WHERE kind='attendance_import_save' AND status IN ('pending','running','paused','failed')
+      AND (state->'result'->>'importId'=$1 OR input->'body'->>'importId'=$1 OR input->'body'->'input'->>'resumeImportId'=$1
+        OR EXISTS (SELECT 1 FROM jsonb_array_elements(COALESCE(state->'result'->'files','[]'::jsonb)) f
+          WHERE f->'result'->>'importId'=$1)) LIMIT 1`, [penalyzeImportId]);
+    if (openImport.rows.length) {
+      res.status(409).json({ message: "Attendance synchronization is unfinished. Resume the saved job in Repository Sync first." });
+      return;
+    }
+    const buffer = await downloadRepositoryUploadBuffer(uploadId);
+    if (buffer.length > 5 * 1024 * 1024) {
+      res.status(413).json({ message: "Workbook exceeds the 5 MB attendance import limit." });
+      return;
+    }
+    const preview = await previewAttendanceFileBase({ originalname: workbook.originalName, buffer });
+    const source: RepositoryImportSource = { uploadId, updatedAt: workbook.updatedAt, deltaImportId: penalyzeImportId };
+    const result = await runSubmittedJob<RepositoryDeltaResult>("attendance_import_save", null, {
+      operation: "repository_delta", body: { importId: penalyzeImportId, preview, actor: getActor(req), files: [{ originalname: workbook.originalName }] }, repositorySources: [source],
+    }, req.user?.sub);
+    res.json({ data: result, message: result.syncWarnings.length ? "Attendance synchronized; repository status needs review."
+      : result.addedRows ? `Appended ${result.addedRows} new rows from scanner re-sync.` : "No new rows; status reconfirmed." });
+  } catch (error) { errorResponse(error, res, next); }
 }
 
 // Recover an untracked or pending workbook after attendance was already saved.

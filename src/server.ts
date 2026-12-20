@@ -130,6 +130,7 @@ import {
   downloadRepositoryUpload,
   listRepositoryUploads,
   restoreRepositoryUploadedStatus,
+  importRepositoryDelta,
 } from "./controller/penalyze-sync.controller";
 import { query } from "./lib/db";
 import { purgeExpiredAttendanceImports } from "./services/attendance.service";
@@ -324,6 +325,7 @@ app.post("/api/repository-sync/pending", requireAuth, requireAdmin, changeReposi
 app.post("/api/repository-sync/uploaded", requireAuth, requireAdmin, changeRepositorySync("uploaded"));
 app.post("/api/repository-sync/reset", requireAuth, requireAdmin, changeRepositorySync("reset"));
 app.post("/api/repository-sync/restore", requireAuth, requireAdmin, restoreRepositoryUploadedStatus);
+app.post("/api/repository-sync/import-delta", requireAuth, requireAdmin, importRepositoryDelta);
 
 app.get("/api/school-years", requireAuth, schoolYears);
 app.post("/api/school-years", requireAuth, requireAdmin, saveSchoolYear);
