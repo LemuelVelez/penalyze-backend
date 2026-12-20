@@ -45,6 +45,9 @@ export type RepositoryDeltaResult = { uploadId: string; penalyzeImportId: string
 type RepositoryUpload = {
   id: string;
   originalName: string;
+  eventAt?: string | null;
+  uploadedAt?: string;
+  schoolYear?: string;
   updatedAt?: string;
   penalyzeStatus: "untracked" | "pending" | "uploaded" | "outdated";
   penalyzeImportId?: string | null;
@@ -171,10 +174,38 @@ export async function listRepositoryUploads(req: AuthenticatedRequest, res: Resp
     res.status(400).json({ message: "Invalid sync status." });
     return;
   }
+  const schoolYearId = req.query.schoolYearId;
+  if (schoolYearId !== undefined && (typeof schoolYearId !== "string" || !UUID.test(schoolYearId))) {
+    res.status(400).json({ message: "Invalid school year." });
+    return;
+  }
   try {
+    let schoolYear: { starts_at: string; ends_at: string } | undefined;
+    if (schoolYearId !== undefined) {
+      const result = await query<{ starts_at: string; ends_at: string }>(
+        "SELECT to_char(starts_at,'YYYY-MM-DD') AS starts_at, to_char(ends_at,'YYYY-MM-DD') AS ends_at FROM school_years WHERE id = $1",
+        [schoolYearId],
+      );
+      schoolYear = result.rows[0];
+      if (!schoolYear) { res.status(404).json({ message: "School year not found." }); return; }
+    }
     const response = await repositoryRequest(`/uploads?status=${encodeURIComponent(status)}`);
-    const payload = JSON.parse((await readBoundedResponse(response, MAX_METADATA_BYTES)).toString("utf8")) as { uploads: unknown[] };
-    res.json({ data: payload.uploads, message: "Repository sync statuses loaded." });
+    const payload = JSON.parse((await readBoundedResponse(response, MAX_METADATA_BYTES)).toString("utf8")) as { uploads: RepositoryUpload[] };
+    let uploads = payload.uploads;
+    if (schoolYear) {
+      const { starts_at, ends_at } = schoolYear;
+      const formatter = new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Manila", year: "numeric", month: "2-digit", day: "2-digit" });
+      uploads = uploads.filter((upload) => {
+        const value = upload.eventAt ?? upload.uploadedAt;
+        if (!value) return false;
+        const date = new Date(value);
+        if (!Number.isFinite(date.getTime())) return false;
+        const parts = formatter.formatToParts(date);
+        const day = `${parts.find(part => part.type === "year")?.value}-${parts.find(part => part.type === "month")?.value}-${parts.find(part => part.type === "day")?.value}`;
+        return day >= starts_at && day <= ends_at;
+      });
+    }
+    res.json({ data: uploads, message: "Repository sync statuses loaded." });
   } catch (error) { errorResponse(error, res, next); }
 }
 

@@ -1,5 +1,6 @@
 import { runSubmittedJob, type JobProgress } from "../services/maintenance-jobs.service";
 import { pool } from "../lib/db";
+import { getActiveOrCurrentSchoolYear } from "../services/school-years.service";
 import type { RepositoryImportSource } from "./penalyze-sync.controller";
 import { isMasterlistActiveForSchoolYear, masterlistActiveError, MANUAL_ATTENDANCE_MASTERLIST_MESSAGE, ZERO_ATTENDANCE_MASTERLIST_MESSAGE } from "../services/masterlist.service";
 import { NextFunction, Request, Response } from "express";
@@ -1529,9 +1530,13 @@ export async function imports(req: Request, res: Response, next: NextFunction) {
   try {
     const limit = Math.min(200, toPositiveInt(req.query.limit, 50));
     const offset = toPositiveInt(req.query.offset, 0);
-    const schoolYearId = req.query.schoolYearId
+    let schoolYearId = req.query.schoolYearId
       ? String(req.query.schoolYearId).trim()
       : undefined;
+    const recentSavedOnly = req.query.recentSavedOnly === "true";
+    if (recentSavedOnly && !schoolYearId) {
+      schoolYearId = (await getActiveOrCurrentSchoolYear()).id;
+    }
     const includeDeleted =
       String(req.query.includeDeleted ?? "").trim().toLowerCase() === "true";
     const records = await listAttendanceImports(
@@ -1539,7 +1544,7 @@ export async function imports(req: Request, res: Response, next: NextFunction) {
       offset,
       schoolYearId,
       includeDeleted,
-      req.query.recentSavedOnly === "true",
+      recentSavedOnly,
     );
 
     res.json({ data: records });
