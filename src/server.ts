@@ -120,6 +120,7 @@ import {
   deleteRecords as deleteSchoolYearRecords,
   deleteImpact as schoolYearDeleteImpact,
   index as schoolYears,
+  repositorySchoolYears,
   remove as deleteSchoolYear,
   save as saveSchoolYear,
   transfer as transferSchoolYearRecords,
@@ -327,6 +328,7 @@ app.post("/api/repository-sync/reset", requireAuth, requireAdmin, changeReposito
 app.post("/api/repository-sync/restore", requireAuth, requireAdmin, restoreRepositoryUploadedStatus);
 app.post("/api/repository-sync/import-delta", requireAuth, requireAdmin, importRepositoryDelta);
 
+app.get("/api/repository-sync/school-years", repositorySchoolYears);
 app.get("/api/school-years", requireAuth, schoolYears);
 app.post("/api/school-years", requireAuth, requireAdmin, saveSchoolYear);
 app.patch("/api/school-years/transfer", requireAuth, requireAdmin, transferSchoolYearRecords);

@@ -1,4 +1,6 @@
 import { NextFunction, Request, Response } from "express";
+import { createHash, timingSafeEqual } from "crypto";
+import { query } from "../lib/db";
 
 import {
   activateSchoolYear,
@@ -33,6 +35,44 @@ export async function index(req: Request, res: Response, next: NextFunction) {
   try {
     const rows = await listSchoolYears(toBoolean(req.query.activeOnly ?? req.query.active_only));
     res.json({ data: rows });
+  } catch (error) {
+    next(error);
+  }
+}
+
+// Read-only calendar metadata for the AttendanceRepository integration.
+export async function repositorySchoolYears(req: Request, res: Response, next: NextFunction) {
+  const key = (process.env.PENALYZE_INTEGRATION_KEY || process.env.Penalyze_Integration_Key || "").trim();
+  if (!key) {
+    res.status(503).json({ message: "AttendanceRepository integration is not configured." });
+    return;
+  }
+
+  const supplied = (req.get("X-Integration-Key") || "").trim();
+  const digest = (value: string) => createHash("sha256").update(value).digest();
+  if (!timingSafeEqual(digest(supplied), digest(key))) {
+    res.status(401).json({ message: "Invalid integration key." });
+    return;
+  }
+
+  try {
+    const result = await query<{
+      id: string;
+      name: string;
+      semester: "first_semester" | "second_semester";
+      starts_at: string;
+      ends_at: string;
+      is_active: boolean;
+    }>(`
+      SELECT id, name, semester,
+             to_char(starts_at, 'YYYY-MM-DD') AS starts_at,
+             to_char(ends_at, 'YYYY-MM-DD') AS ends_at,
+             is_active
+      FROM school_years
+      ORDER BY starts_at DESC, name DESC, semester DESC
+    `);
+    res.setHeader("Cache-Control", "no-store");
+    res.json({ data: result.rows });
   } catch (error) {
     next(error);
   }
